@@ -12,6 +12,8 @@
 #   scripts/git_cleanup.sh --base REF ...              compare with REF, a remote-tracking
 #                                                      branch such as origin/master
 #   scripts/git_cleanup.sh --no-gh ...                 do not look up open PRs
+#   scripts/git_cleanup.sh --recent-minutes N ...      keep worktrees changed in the last N
+#                                                      minutes (default 60; 0 turns this off)
 #   scripts/git_cleanup.sh --self-test                 run the fixture test
 #
 # The base is the first of: --base REF; the GIT_CLEANUP_BASE environment
@@ -28,6 +30,26 @@
 # with an open PR, worktrees with uncommitted changes, and locked worktrees.
 # Remote branches are only listed, never deleted.
 #
+# A worktree that would be deleted is also kept while it is in use:
+#   - in use by a job: one of your running or pending batch jobs runs from it
+#     (its working directory, its batch script, or the script's --chdir or -wd
+#     resolves into the worktree), or its job text names the worktree's path.
+#     Slurm: one squeue call, and the script read from disk (scontrol write
+#     batch_script when it cannot be). Grid Engine: qstat. With neither, this
+#     check is skipped and the script says so.
+#   - in use by a process: one of your processes on this host has its working
+#     directory in the worktree, or names it on its command line (/proc; on a
+#     system without /proc, such as macOS, this check is skipped and the script
+#     says so). Processes on other hosts are not seen.
+#   - changed recently: the worktree directory, its index, HEAD or HEAD reflog
+#     changed within --recent-minutes (default 60), as for a worktree a subagent
+#     has just created.
+# When the job list or the process list cannot be read, every clean, merged
+# worktree is kept, with the reason. --execute runs the checks again right
+# before it deletes each worktree or leftover directory. GIT_CLEANUP_SCHEDULER=
+# slurm|sge|none overrides the scheduler detection, and GIT_CLEANUP_PROC_ROOT
+# the /proc it reads (the self-test uses both).
+#
 # Leftover directories: directories directly under
 # <main worktree>/.claude/worktrees/ that git does not list as worktrees, such
 # as what a failed `git worktree remove` leaves. Each is listed as DELETE when
@@ -37,8 +59,9 @@
 # (such as .env.local), every symlink matches the same path in the main checkout
 # (such as _data) or is a tracked symlink, and a top-level .git file only points
 # to a git dir. Any other entry, or a failed or short hash-object or cat-file
-# run, keeps the directory. --execute checks registration and content again
-# right before it deletes each leftover. When `git worktree remove` fails after
+# run, keeps the directory. The in-use checks above apply, with "changed
+# recently" meaning any file in it. --execute checks registration and content
+# again right before it deletes each leftover. When `git worktree remove` fails after
 # git has unregistered the worktree, the same check runs on what is left and,
 # if it passes, rm -rf finishes the job.
 #
@@ -100,6 +123,271 @@ in_main() {
 }
 
 contains_line() { grep -qxF -- "$2" <<<"$1"; }
+
+# ---- in-use checks ----
+# Every check fails safe: when it cannot decide, the worktree is kept.
+#
+# Batch jobs: sched is slurm, sge or none. job_ids lists the user's running and
+# pending jobs; job_cache/<id> holds the text searched for a worktree path. A
+# job's directory, command and script do not change, so each id is read once.
+sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why=""
+recent_minutes=60
+# Processes: proc_state is ok, none (no /proc, as on macOS) or failed.
+proc_root="${GIT_CLEANUP_PROC_ROOT:-/proc}" proc_state="" proc_fail_why=""
+
+detect_scheduler() {
+    sched="${GIT_CLEANUP_SCHEDULER:-auto}"
+    if [ "$sched" = auto ]; then
+        if command -v squeue >/dev/null 2>&1; then sched=slurm
+        elif command -v qstat >/dev/null 2>&1; then sched=sge
+        else sched=none
+        fi
+    fi
+    case "$sched" in
+        slurm) sched_cmd="squeue" ;;
+        sge) sched_cmd="qstat" ;;
+        none) sched_cmd="" ;;
+        *) echo "ERROR: GIT_CLEANUP_SCHEDULER must be auto, slurm, sge or none, got: $sched" >&2; return 1 ;;
+    esac
+    sched_user="${USER:-$(id -un)}"
+}
+
+# Print the readable regular file $1, at most 1 MB of it.
+cat_small() { if [ -f "$1" ] && [ -r "$1" ]; then head -c 1000000 "$1"; fi; }
+
+# Read the job list again, and the details of any id not seen before. On a
+# failed or unexpected answer, set job_query_failed (with job_fail_why) so that
+# no worktree is deleted blind.
+refresh_jobs() {
+    local id ids f wd cmd bad err="$job_cache/sched.err"
+    job_query_failed=0 job_fail_why="" job_ids=""
+    case "$sched" in
+        slurm)
+            # One call for every job: %A the job id (an array task's own id),
+            # %Z the working directory, %o the command (the batch script's
+            # path). `scontrol show job` takes seconds per job on a busy
+            # cluster, so it is not asked for each.
+            if ! ids="$(squeue -u "$sched_user" -h -o $'%A\t%Z\t%o' 2>"$err")"; then
+                job_query_failed=1 job_fail_why="squeue failed: $(head -n 1 "$err")"; return 0
+            fi
+            bad="$(grep -vE $'^[0-9]+\t' <<<"$ids" | grep -v '^$' || true)"
+            if [ -n "$bad" ]; then
+                job_query_failed=1 job_fail_why="squeue printed a line that is not a job: $(head -n 1 <<<"$bad")"; return 0
+            fi
+            while IFS=$'\t' read -r id wd cmd; do
+                [ -n "$id" ] || continue
+                job_ids="$job_ids $id"
+                f="$job_cache/$id"
+                [ -e "$f" ] && continue
+                {
+                    printf 'WorkDir=%s\nCommand=%s\n' "$wd" "$cmd"
+                    # The script as it is on disk; when it cannot be read,
+                    # the copy Slurm kept at submission.
+                    if [ -f "$cmd" ] && [ -r "$cmd" ]; then
+                        cat_small "$cmd"
+                    else
+                        scontrol write batch_script "$id" - 2>/dev/null || true
+                    fi
+                } > "$f.tmp" && mv "$f.tmp" "$f"
+            done <<<"$ids" ;;
+        sge)
+            if ! ids="$(qstat -u "$sched_user" 2>"$err")"; then
+                job_query_failed=1 job_fail_why="qstat failed: $(head -n 1 "$err")"; return 0
+            fi
+            # With jobs, Grid Engine's list starts with a job-ID header line.
+            # Anything else, such as the usage line of a site's qstat wrapper
+            # that is not Grid Engine, is not a job list.
+            if [ -n "$ids" ]; then
+                case "$(head -n 1 <<<"$ids")" in
+                    *job-ID*) ;;
+                    *) job_query_failed=1 job_fail_why="qstat -u printed something that is not a job list: $(head -n 1 <<<"$ids")"; return 0 ;;
+                esac
+            fi
+            ids="$(awk 'NR > 2 && $1 ~ /^[0-9]+$/ { print $1 }' <<<"$ids" | sort -u)"
+            for id in $ids; do
+                job_ids="$job_ids $id"
+                f="$job_cache/$id"
+                [ -e "$f" ] && continue
+                # cwd:, script_file: and the script file.
+                if ! qstat -j "$id" > "$f.tmp" 2>"$err"; then
+                    rm -f "$f.tmp"
+                    job_query_failed=1 job_fail_why="qstat -j $id failed: $(head -n 1 "$err")"; return 0
+                fi
+                cmd="$(awk -F': *' '$1 == "script_file" { print $2; exit }' "$f.tmp")"
+                cat_small "$cmd" >> "$f.tmp" || true
+                mv "$f.tmp" "$f"
+            done ;;
+        *) return 0 ;;
+    esac
+}
+
+# The extended regex that matches the path $1 as a whole path: the next
+# character must end the path or start a subdirectory, so /x/wt does not match
+# /x/wt-2.
+path_re() {
+    local esc
+    esc="$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$1")"
+    printf '%s' "(^|[^A-Za-z0-9._/-])$esc([^A-Za-z0-9._-]|\$)"
+}
+
+# 0 when the file $2 names the path $1; also 0 when grep fails, so an error
+# keeps the worktree.
+path_in_file() {
+    local rc=0
+    grep -qE "$(path_re "$1")" "$2" 2>/dev/null || rc=$?
+    [ "$rc" != 1 ]
+}
+
+# Print the physical form of the absolute path $1, which need not exist: its
+# longest existing directory prefix resolved with pwd -P, then the rest.
+resolve_path() {
+    local d="$1" tail=""
+    while [ -n "$d" ] && [ ! -d "$d" ]; do tail="/${d##*/}$tail"; d="${d%/*}"; done
+    d="$(cd "${d:-/}" 2>/dev/null && pwd -P)" || return 1
+    printf '%s%s\n' "${d%/}" "$tail"
+}
+
+# Print the paths a job runs from, one per line, from its text $1: Slurm's
+# WorkDir= and Command=, Grid Engine's cwd: and script_file:, and the script's
+# `#SBATCH --chdir` (or -D) and `#$ -wd` lines.
+job_dirs() {
+    {
+        grep -oE '(^|[[:space:]])(WorkDir|Command)=[^[:space:]]+' "$1" | sed -E 's/^[[:space:]]*[A-Za-z]+=//'
+        awk -F': *' '$1 == "cwd" || $1 == "script_file" { print $2 }' "$1"
+        sed -nE 's/^#SBATCH[[:space:]]+(--chdir=|--chdir[[:space:]]+|-D[[:space:]]*)([^[:space:]]+).*/\2/p' "$1"
+        sed -nE 's/^#\$[[:space:]]+-wd[[:space:]]+([^[:space:]]+).*/\1/p' "$1"
+    } 2>/dev/null | tr -d "\"'" | sort -u
+}
+
+# Print "<id> (<why>)" for a job that uses worktree $1, and return 0.
+#   - runs from it: a path job_dirs finds resolves into the worktree, through
+#     any symlink (a "current" link to the worktree, say).
+#   - names it: the job text names the worktree's path, or a path containing
+#     its name resolves into it, as a `cd` in the script body would. A job may
+#     name it through a symlink, such as a /tmp that is a link to another
+#     disk, or a link in the home directory to project storage.
+job_using() {
+    local id f phys tok r
+    phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
+    for id in $job_ids; do
+        f="$job_cache/$id"
+        while IFS= read -r tok; do
+            case "$tok" in /*) ;; *) continue ;; esac
+            r="$(resolve_path "$tok")" || continue
+            case "$r" in
+                "$phys"|"$phys"/*) echo "$id (runs from $tok)"; return 0 ;;
+            esac
+        done < <(job_dirs "$f")
+    done
+    for id in $job_ids; do
+        f="$job_cache/$id"
+        if path_in_file "$1" "$f" || { [ "$phys" != "$1" ] && path_in_file "$phys" "$f"; }; then
+            echo "$id (its script names it)"
+            return 0
+        fi
+        while IFS= read -r tok; do
+            r="$(resolve_path "$tok")" || continue
+            case "$r" in
+                "$phys"|"$phys"/*) echo "$id (its script names it)"; return 0 ;;
+            esac
+        done < <(grep -oE '/[A-Za-z0-9._/+@,~-]+' "$f" | grep -F -- "/${phys##*/}" | sort -u)
+    done
+    return 1
+}
+
+# Read the user's processes on this host: "<pid>\t<cwd>\t<command line>" per
+# line in job_cache/procs. Without /proc (macOS), proc_state is none. When the
+# listing does not include this script's own process, it is not trusted and
+# proc_state is failed.
+refresh_procs() {
+    local p pids cwd cmd out="$job_cache/procs"
+    proc_state=ok proc_fail_why=""
+    : > "$out"
+    if [ ! -d "$proc_root" ]; then proc_state=none; return 0; fi
+    pids="$(find "$proc_root" -mindepth 1 -maxdepth 1 -user "$(id -u)" -name '[0-9]*' -print 2>/dev/null || true)"
+    if ! contains_line "$pids" "$proc_root/$$"; then
+        proc_state=failed proc_fail_why="listing $proc_root did not show this script's own process"
+        return 0
+    fi
+    while IFS= read -r p; do
+        [ "$p" = "$proc_root/$$" ] && continue
+        cwd="$(readlink "$p/cwd" 2>/dev/null)" || continue   # ended, or not readable
+        cmd="$(tr '\0\t\n' '   ' < "$p/cmdline" 2>/dev/null)" || cmd=""
+        printf '%s\t%s\t%s\n' "${p##*/}" "$cwd" "$cmd" >> "$out"
+    done <<<"$pids"
+}
+
+# Print "<pid> (<command>)" for a process of the user on this host whose
+# working directory is in worktree $1, or whose command line names it. The
+# command lines are searched with one grep over the whole list; a failing grep
+# counts as a match, so an error keeps the worktree.
+proc_using() {
+    local phys pid cwd cmd line rc=0
+    [ "$proc_state" = ok ] || return 1
+    phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
+    while IFS=$'\t' read -r pid cwd cmd; do
+        case "$cwd" in
+            "$phys"|"$phys"/*|"$1"|"$1"/*) echo "$pid (${cmd%% *}, working directory)"; return 0 ;;
+        esac
+    done < "$job_cache/procs"
+    # Captured, not piped: grep -m 1 exits at the first match, the writer can
+    # then die of SIGPIPE, and pipefail would turn the match into a failure.
+    cmd="$(cut -f 1,3 "$job_cache/procs")" || { echo "? (the process list could not be read)"; return 0; }
+    line="$(grep -m 1 -E -e "$(path_re "$1")" -e "$(path_re "$phys")" <<<"$cmd")" || rc=$?
+    case "$rc" in
+        0) pid="${line%%$'\t'*}" cmd="${line#*$'\t'}"; echo "$pid (${cmd%% *}, command line)" ;;
+        1) return 1 ;;
+        *) echo "? (the process list could not be searched)" ;;
+    esac
+}
+
+# Modification time of $1 in seconds since the epoch (GNU, then BSD stat).
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+
+# When worktree $1 was created or changed within recent_minutes, print how
+# many minutes ago and return 0. Looks at the directory, and in its git dir the
+# index, HEAD and HEAD reflog. With $2 = leftover, $1 is a directory that is no
+# longer a worktree: look at it and everything in it instead, as git -C there
+# would find the enclosing repository's git dir.
+recent_age() {
+    local gd f t newest=0 now
+    [ "$recent_minutes" -gt 0 ] || return 1
+    if [ "${2:-}" = leftover ]; then
+        f="$(find "$1" -mmin "-$recent_minutes" -print -quit 2>/dev/null)"
+        [ -n "$f" ] || return 1
+        newest="$(mtime_of "$f")" || newest="$(date +%s)"
+    else
+        gd="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)" || gd="$1/.git"
+        for f in "$1" "$gd/index" "$gd/HEAD" "$gd/logs/HEAD"; do
+            [ -e "$f" ] || continue
+            t="$(mtime_of "$f")" || continue
+            if [ "$t" -gt "$newest" ]; then newest="$t"; fi
+        done
+    fi
+    now="$(date +%s)"
+    if [ $((now - newest)) -ge $((recent_minutes * 60)) ]; then return 1; fi
+    t=$(( (now - newest) / 60 ))
+    if [ "$t" -lt 0 ]; then t=0; fi
+    echo "$t"
+}
+
+# Print why worktree $1 must be kept although it is clean and merged, or nothing.
+# $2 = leftover for a directory that is no longer a worktree (see recent_age).
+in_use_reason() {
+    local why age
+    if [ "$job_query_failed" = 1 ]; then
+        echo "could not list your batch jobs ($job_fail_why); rerun when it works"
+    elif [ "$proc_state" = failed ]; then
+        echo "could not list your processes ($proc_fail_why)"
+    elif why="$(job_using "$1")"; then
+        echo "in use by job $why"
+    elif why="$(proc_using "$1")"; then
+        echo "in use by process $why"
+    elif age="$(recent_age "$1" "${2:-}")"; then
+        echo "created or changed $age min ago (--recent-minutes $recent_minutes)"
+    fi
+}
+
 
 # ---- leftover directories ----
 # A leftover is a directory that is not, or no longer, a registered worktree:
@@ -269,7 +557,7 @@ cleanup() {
     fi
 
     # ---- worktrees ----
-    local -a wt_delete=()
+    local -a wt_delete=() wt_delete_branch=()
     local kept_wt_branches="" path="" head="" branch="" locked=0 line wt_list
     # Stop rather than miss a checked-out branch: git older than 2.17 cannot
     # list worktrees in the porcelain format this relies on.
@@ -279,8 +567,29 @@ cleanup() {
         echo "Use git 2.17 or newer." >&2
         return 1
     fi
+    detect_scheduler || return 1
+    job_cache="$(mktemp -d "${TMPDIR:-/tmp}/git_cleanup_jobs.XXXXXX")"
+    # shellcheck disable=SC2064  # expand job_cache now; it is local to this run
+    trap "rm -rf '$job_cache'" EXIT
+    refresh_jobs
+    refresh_procs
     echo
     echo "== Worktrees"
+    if [ "$sched" = none ]; then
+        echo "  note: no batch scheduler command (squeue, or a Grid Engine qstat) found; worktrees were not checked for jobs using them."
+    elif [ "$job_query_failed" = 1 ]; then
+        echo "  note: listing your batch jobs failed ($job_fail_why); clean, merged worktrees are kept."
+    else
+        echo "  batch jobs: $(wc -w <<<"$job_ids" | tr -d ' ') running or pending job(s) of $sched_user checked with $sched_cmd"
+    fi
+    case "$proc_state" in
+        none) echo "  note: no $proc_root here; worktrees were not checked for processes using them." ;;
+        failed) echo "  note: $proc_fail_why; clean, merged worktrees are kept." ;;
+        *) echo "  processes: $(wc -l < "$job_cache/procs" | tr -d ' ') of your processes on $(hostname 2>/dev/null || echo this host) checked (other hosts are not seen)" ;;
+    esac
+    if [ "$recent_minutes" -gt 0 ]; then
+        echo "  recent: worktrees created or changed in the last $recent_minutes min are kept (--recent-minutes)"
+    fi
     local main_wt=""
     flush_wt() {
         [ -n "$path" ] || return 0
@@ -292,15 +601,18 @@ cleanup() {
             echo "  KEEP    $path  [${branch:-(detached)}] main checkout or the current one"
             kept_wt_branches="$kept_wt_branches"$'\n'"$branch"
         else
-            local name="${branch:-(detached)}" dirty
+            local name="${branch:-(detached)}" dirty reason
             if [ ! -d "$path" ]; then
                 echo "  DELETE  $path  [$name] directory is missing"
                 wt_delete+=("$path")
+                wt_delete_branch+=("$branch")
             elif [ "$locked" = 1 ]; then
                 echo "  KEEP    $path  [$name] locked"
                 kept_wt_branches="$kept_wt_branches"$'\n'"$branch"
             else
-                dirty="$(git -C "$path" status --porcelain | wc -l | tr -d ' ')"
+                # --no-optional-locks: do not rewrite the index, whose mtime
+                # the recent check reads.
+                dirty="$(git --no-optional-locks -C "$path" status --porcelain | wc -l | tr -d ' ')"
                 if [ "$dirty" != 0 ]; then
                     echo "  KEEP    $path  [$name] $dirty uncommitted change(s); review by hand"
                     kept_wt_branches="$kept_wt_branches"$'\n'"$branch"
@@ -308,8 +620,15 @@ cleanup() {
                     echo "  KEEP    $path  [$name] open PR"
                     kept_wt_branches="$kept_wt_branches"$'\n'"$branch"
                 elif in_main "$head"; then
-                    echo "  DELETE  $path  [$name] clean, all commits in $base"
-                    wt_delete+=("$path")
+                    reason="$(in_use_reason "$path")"
+                    if [ -n "$reason" ]; then
+                        echo "  KEEP    $path  [$name] clean, all commits in $base, but $reason"
+                        kept_wt_branches="$kept_wt_branches"$'\n'"$branch"
+                    else
+                        echo "  DELETE  $path  [$name] clean, all commits in $base"
+                        wt_delete+=("$path")
+                        wt_delete_branch+=("$branch")
+                    fi
                 else
                     echo "  KEEP    $path  [$name] clean, but has commits not in $base"
                     kept_wt_branches="$kept_wt_branches"$'\n'"$branch"
@@ -330,7 +649,7 @@ cleanup() {
 
     # ---- leftover directories under <main worktree>/.claude/worktrees ----
     local -a lo_delete=()
-    local lo_root="$main_wt/.claude/worktrees" regs="" d phys lo_any=0
+    local lo_root="$main_wt/.claude/worktrees" regs="" d phys lo_any=0 reason
     echo
     echo "== Leftover directories in $lo_root (not registered worktrees)"
     if [ -z "$main_wt" ]; then
@@ -347,7 +666,10 @@ cleanup() {
             phys="$(cd "$d" 2>/dev/null && pwd -P)" || phys="$d"
             if contains_line "$regs" "$phys"; then continue; fi
             lo_any=1
-            if leftover_check "$d"; then
+            reason="$(in_use_reason "$d" leftover)"
+            if [ -n "$reason" ]; then
+                echo "  KEEP    $d  not a registered worktree, but $reason"
+            elif leftover_check "$d"; then
                 echo "  DELETE  $d  not a registered worktree; nothing would be lost ($lo_summary)"
                 lo_delete+=("$d")
             else
@@ -417,10 +739,21 @@ cleanup() {
     git for-each-ref --format='%(refname:short) %(objectname)' refs/heads > "$backup"
     echo "Branch tips saved to $backup"
 
-    local p failed=0
+    local p i late_kept="" failed=0
     if [ "${#wt_delete[@]}" -gt 0 ]; then
-        for p in "${wt_delete[@]}"; do
+        for i in "${!wt_delete[@]}"; do
+            p="${wt_delete[$i]}"
             if [ ! -d "$p" ]; then continue; fi
+            # A job may have started, or a process begun using it, since the
+            # listing above: check again right before deleting.
+            refresh_jobs
+            refresh_procs
+            reason="$(in_use_reason "$p")"
+            if [ -n "$reason" ]; then
+                echo "kept worktree $p: $reason (checked again before deleting)"
+                late_kept="$late_kept"$'\n'"${wt_delete_branch[$i]}"
+                continue
+            fi
             # Clear Python bytecode caches first, which leaves git less to
             # delete. This does not prevent the failure handled below: on some
             # network file systems, `git worktree remove` can stop with
@@ -457,8 +790,16 @@ cleanup() {
     if [ "${#lo_delete[@]}" -gt 0 ]; then
         for p in "${lo_delete[@]}"; do
             if [ ! -d "$p" ]; then continue; fi
-            # Check again right before deleting: a new worktree may have been
-            # registered there, or a file added, since the listing.
+            # Check again right before deleting: a job or process may use it,
+            # a new worktree may have been registered there, or a file added,
+            # since the listing.
+            refresh_jobs
+            refresh_procs
+            reason="$(in_use_reason "$p" leftover)"
+            if [ -n "$reason" ]; then
+                echo "kept leftover $p: $reason (checked again before deleting)"
+                continue
+            fi
             if ! regs="$(registered_paths)"; then
                 echo "kept leftover $p: 'git worktree list' failed" >&2
                 failed=1
@@ -484,6 +825,10 @@ cleanup() {
     git worktree prune
     if [ "${#br_delete[@]}" -gt 0 ]; then
         for b in "${br_delete[@]}"; do
+            if contains_line "$late_kept" "$b"; then
+                echo "kept branch $b: checked out in a kept worktree"
+                continue
+            fi
             if git branch -D -q "$b"; then echo "deleted branch $b"; else failed=1; fi
         done
     fi
@@ -507,6 +852,13 @@ self_test() {
     export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
     export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
     export GIT_CONFIG_NOSYSTEM=1 HOME="$tmp"
+    # Never ask the real scheduler about fixture paths; the in-use tests below
+    # put stub squeue/scontrol/qstat commands first on PATH instead.
+    export GIT_CLEANUP_SCHEDULER=none
+    # Make the fixture look old, so that the recent rule keeps only the
+    # worktrees a test creates afterwards. touch -h -t works with GNU and BSD
+    # touch; -h dates a symlink itself rather than creating its missing target.
+    backdate() { find "$@" -exec touch -h -t 202001010000 {} +; }
     unset GIT_CLEANUP_BASE
 
     expect() {  # expect <description> <pattern> (grep -E against $out)
@@ -564,6 +916,7 @@ self_test() {
         echo "gitdir: $tmp/work/.git/worktrees/lo-clean" > $lo/lo-clean/.git
         cp a.txt $lo/lo-new/ && echo 'not committed' > $lo/lo-new/notes.txt
     ) || { echo "FAIL: could not build the fixture"; return 1; }
+    backdate "$tmp"
 
     echo "dry run:"
     out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
@@ -620,6 +973,165 @@ self_test() {
     out="$(bash "$script" --no-gh "$tmp/work" --execute --include-unmerged 2>&1)" || true
     expect_ref absent unmerged
     expect_ref present wt-dirty
+    # In-use checks. Every worktree below is clean and at main, so only
+    # an in-use check keeps it. The stub squeue prints "id<TAB>WorkDir<TAB>
+    # command" lines, as `squeue -o '%A\t%Z\t%o'` does:
+    #   4242: WorkDir wt-job-2; its command file on disk has `cd wt-cmdfile`.
+    #   4343: its command file cannot be read, so the script comes from the
+    #         stub `scontrol write batch_script`, which cds to wt-script
+    #         through the symlink link/.
+    #   4444: WorkDir is current/src, with current a symlink to wt-code; its
+    #         job script, out/jobs/<id>/job.sbatch.sh, has --chdir=cur2/src
+    #         (cur2 -> wt-ghc2). Neither path contains the worktree's name, so
+    #         only the "runs from" check finds them.
+    #   4545: listed from the second squeue call on, WorkDir wt-late.
+    # Grid Engine job 777 has cwd: wt-sge. wt-job, a prefix of wt-job-2, is
+    # named by no job. Where $tmp is itself behind a symlink, every stub path
+    # is one too.
+    (
+        set -e
+        cd "$tmp/work"
+        for w in wt-old wt-job wt-job-2 wt-cmdfile wt-script wt-late wt-sge wt-code wt-ghc2 wt-proc wt-pcmd; do
+            git worktree add -q --detach "$tmp/$w" main
+        done
+        mkdir -p "$tmp/logs" "$tmp/out/jobs/20261202-000000-abc123" "$tmp/fakeproc" \
+            "$tmp/bin-slurm" "$tmp/bin-sge" "$tmp/bin-fail" "$tmp/bin-bad" "$tmp/bin-wrap"
+        ln -s . "$tmp/link"   # job 4343 names wt-script through this symlink
+        ln -s wt-code "$tmp/current" && ln -s wt-ghc2 "$tmp/cur2"
+        printf '#!/bin/bash\ncd %s/wt-cmdfile\n./run.sh\n' "$tmp" > "$tmp/logs/job4242.sbatch.sh"
+        jd="$tmp/out/jobs/20261202-000000-abc123"
+        printf '#!/bin/bash\n#SBATCH --job-name=job-1\n#SBATCH --chdir=%s/cur2/src\n#SBATCH --output=%s/logs/x.log\nset -euo pipefail\n./run.sh\n' \
+            "$tmp" "$tmp" > "$jd/job.sbatch.sh"
+        cat > "$tmp/bin-slurm/squeue" <<'EOF'
+#!/bin/sh
+T=@TMP@
+d="$(dirname "$0")"
+n=$(($(cat "$d/calls" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$d/calls"
+printf '4242\t%s/wt-job-2\t%s/logs/job4242.sbatch.sh\n' "$T" "$T"
+printf '4343\t/elsewhere\t/elsewhere/b.sh\n'
+printf '4444\t%s/current/src\t%s/out/jobs/20261202-000000-abc123/job.sbatch.sh\n' "$T" "$T"
+if [ "$n" -gt 1 ]; then printf '4545\t%s/wt-late\t/elsewhere/c.sh\n' "$T"; fi
+EOF
+        cat > "$tmp/bin-slurm/scontrol" <<'EOF'
+#!/bin/sh
+T=@TMP@
+if [ "$1 $2 $3" = "write batch_script 4343" ]; then
+    printf '#!/bin/bash\ncd "%s/link/wt-script" && ./run.sh\n' "$T"
+else
+    exit 1
+fi
+EOF
+        cat > "$tmp/bin-sge/qstat" <<'EOF'
+#!/bin/sh
+T=@TMP@
+if [ "$1" = -u ]; then
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    777 0.5 a u r\n'
+elif [ "$1" = -j ] && [ "$2" = 777 ]; then
+    printf 'job_number:  777\ncwd:  %s/wt-sge\nscript_file:  /elsewhere/a.sh\n' "$T"
+fi
+EOF
+        printf '#!/bin/sh\necho "squeue: error: cannot reach slurmctld" >&2\nexit 1\n' > "$tmp/bin-fail/squeue"
+        printf '#!/bin/sh\necho "slurm_load_jobs error: Socket timed out"\n' > "$tmp/bin-bad/squeue"
+        # A qstat that is a site's wrapper, not Grid Engine: a usage line, exit 0.
+        printf '#!/bin/sh\necho "usage: qstat [options]"\n' > "$tmp/bin-wrap/qstat"
+        sed -i.orig "s|@TMP@|$tmp|" "$tmp/bin-slurm/squeue" "$tmp/bin-slurm/scontrol" "$tmp/bin-sge/qstat"
+        chmod +x "$tmp"/bin-*/*
+    ) || { echo "FAIL: could not build the in-use fixture"; return 1; }
+    backdate "$tmp"
+    git -C "$tmp/work" worktree add -q -b fresh "$tmp/wt-fresh" main   # new, like a subagent's
+    mkdir "$tmp/work/.claude/worktrees/lo-fresh" && cp "$tmp/work/a.txt" "$tmp/work/.claude/worktrees/lo-fresh/"
+
+    echo "in use: no scheduler, default --recent-minutes:"
+    out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "no scheduler is noted" 'note: no batch scheduler command .* found'
+    expect "fresh worktree is kept by the recent rule" 'KEEP    .*/wt-fresh  \[fresh\] clean, all commits in origin/main, but created or changed 0 min ago'
+    expect "branch of the fresh worktree is kept" '^  KEEP    fresh  checked out in a kept worktree'
+    expect "old worktree is deleted" 'DELETE  .*/wt-old  \[\(detached\)\] clean'
+    expect "without a scheduler, a job's worktree is deleted" 'DELETE  .*/wt-job-2  '
+    expect "fresh leftover is kept by the recent rule" 'KEEP    .*/lo-fresh  not a registered worktree, but created or changed 0 min ago'
+
+    echo "in use: --recent-minutes 0:"
+    out="$(bash "$script" --no-gh "$tmp/work" --recent-minutes 0 2>&1)"
+    expect "fresh worktree is deleted" 'DELETE  .*/wt-fresh  \[fresh\] clean'
+    expect "its branch is deleted" '^  DELETE  fresh  all commits'
+    if grep -q '^  recent:' <<<"$out"; then echo "  FAIL  recent rule still announced"; fails=$((fails + 1)); else echo "  ok    recent rule off"; fi
+    expect "fresh leftover is deleted" 'DELETE  .*/lo-fresh  not a registered worktree; nothing would be lost'
+
+    echo "in use: stub Slurm (squeue, scontrol):"
+    rm -f "$tmp/bin-slurm/calls"
+    out="$(PATH="$tmp/bin-slurm:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "jobs are counted" 'batch jobs: 3 running or pending job\(s\) of .* checked with squeue'
+    expect "worktree in a job's WorkDir is kept" 'KEEP    .*/wt-job-2  \[\(detached\)\] .*in use by job 4242 \(runs from .*/wt-job-2\)$'
+    expect "worktree named in a job's command file is kept" 'KEEP    .*/wt-cmdfile  .*in use by job 4242 \(its script names it\)$'
+    expect "worktree named in a job's batch script (scontrol) is kept" 'KEEP    .*/wt-script  .*in use by job 4343 \(its script names it\)$'
+    expect "worktree its WorkDir resolves into is kept" 'KEEP    .*/wt-code  .*in use by job 4444 \(runs from .*/current/src\)$'
+    expect "worktree its --chdir resolves into is kept" 'KEEP    .*/wt-ghc2  .*in use by job 4444 \(runs from .*/cur2/src\)$'
+    expect "prefix of a job's worktree is deleted" 'DELETE  .*/wt-job  \[\(detached\)\]'
+    expect "an unused worktree is deleted" 'DELETE  .*/wt-old  \[\(detached\)\] clean, all commits in origin/main$'
+    expect "a job not yet listed does not keep its worktree" 'DELETE  .*/wt-late  '
+    expect "fresh worktree is still kept" 'KEEP    .*/wt-fresh  .*created or changed'
+
+    echo "in use: stub Grid Engine (qstat):"
+    out="$(PATH="$tmp/bin-sge:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "jobs checked with qstat" 'batch jobs: 1 running or pending job\(s\) of .* checked with qstat'
+    expect "worktree in a job's cwd is kept" 'KEEP    .*/wt-sge  .*in use by job 777 \(runs from .*/wt-sge\)$'
+    expect "other worktrees are deleted" 'DELETE  .*/wt-job-2  '
+
+    echo "in use: squeue fails:"
+    out="$(PATH="$tmp/bin-fail:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "failure is noted" 'note: listing your batch jobs failed \(squeue failed: squeue: error: cannot reach slurmctld\)'
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs'
+    expect "leftovers are kept" 'KEEP    .*/lo-new  not a registered worktree, but could not list your batch jobs'
+
+    echo "in use: squeue prints something that is not a job:"
+    out="$(PATH="$tmp/bin-bad:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(squeue printed a line that is not a job: slurm_load_jobs error'
+
+    echo "in use: qstat prints something that is not a job list:"
+    out="$(PATH="$tmp/bin-wrap:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(qstat -u printed something that is not a job list: usage: qstat'
+
+    echo "in use: processes:"
+    if [ -r "/proc/$$/cmdline" ]; then
+        local p1 p2 _
+        (cd "$tmp/wt-proc" && exec sleep 300) & p1=$!
+        (cd "$tmp" && exec sh -c 'sleep 300; :' "$tmp/wt-pcmd/run.sh") & p2=$!
+        for _ in $(seq 1 50); do
+            if [ "$(readlink "/proc/$p1/cwd" 2>/dev/null)" = "$(cd "$tmp/wt-proc" && pwd -P)" ] \
+                && grep -q wt-pcmd "/proc/$p2/cmdline" 2>/dev/null; then break; fi
+            sleep 0.1
+        done
+        out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
+        kill "$p1" "$p2" 2>/dev/null || true
+        wait "$p1" "$p2" 2>/dev/null || true
+        expect "processes are counted" '^  processes: [0-9]+ of your processes on '
+        expect "worktree a process works in is kept" "KEEP    .*/wt-proc  .*in use by process $p1 \\(sleep, working directory\\)$"
+        expect "worktree a command line names is kept" "KEEP    .*/wt-pcmd  .*in use by process $p2 \\(sh, command line\\)$"
+        expect "an unused worktree is deleted" 'DELETE  .*/wt-old  \[\(detached\)\] clean, all commits in origin/main$'
+    else
+        echo "  SKIP  no /proc here; the process check is not tested"
+    fi
+    out="$(GIT_CLEANUP_PROC_ROOT="$tmp/fakeproc" bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "a process list without this script is not trusted" 'note: listing .*/fakeproc did not show this script.s own process; clean, merged worktrees are kept'
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your processes'
+    out="$(GIT_CLEANUP_PROC_ROOT="$tmp/no-such-proc" bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "without /proc the check is skipped and noted" 'note: no .*/no-such-proc here; worktrees were not checked for processes'
+
+    echo "in use: stub Slurm, --execute:"
+    rm -f "$tmp/bin-slurm/calls"
+    out="$(PATH="$tmp/bin-slurm:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect "a job that appears before deletion keeps its worktree" 'kept worktree .*/wt-late: in use by job 4545 \(runs from .*/wt-late\) \(checked again before deleting\)'
+    expect "old worktree is removed" 'removed worktree .*/wt-old$'
+    expect "prefix worktree is removed" 'removed worktree .*/wt-job$'
+    for w in wt-fresh wt-job-2 wt-cmdfile wt-script wt-late wt-code wt-ghc2; do
+        if [ -d "$tmp/$w" ]; then echo "  ok    $w kept"; else echo "  FAIL  $w should be kept"; fails=$((fails + 1)); fi
+    done
+    for w in wt-old wt-job wt-sge wt-proc wt-pcmd; do
+        if [ -d "$tmp/$w" ]; then echo "  FAIL  $w should be removed"; fails=$((fails + 1)); else echo "  ok    $w removed"; fi
+    done
+    expect_ref present fresh
+
 
     # A stub git in front of the real one. For a worktree named wt-fail-*,
     # `git worktree remove` unregisters and deletes it, puts its files and a
@@ -656,6 +1168,7 @@ EOF
         mkdir "$tmp/work/.claude/worktrees/lo-short"
         cp "$tmp/work/a.txt" "$tmp/work/b.txt" "$tmp/work/.claude/worktrees/lo-short/"
     ) || { echo "FAIL: could not build the stub git fixture"; return 1; }
+    backdate "$tmp"
 
     echo "leftover check fails closed (hash-object prints too few lines):"
     out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_HASH=short bash "$script" --no-gh "$tmp/work" 2>&1)"
@@ -779,6 +1292,17 @@ while [ "$#" -gt 0 ]; do
         --execute) execute=1 ;;
         --include-unmerged) include_unmerged=1 ;;
         --no-gh) use_gh=0 ;;
+        --recent-minutes|--recent-minutes=*)
+            if [ "$1" = --recent-minutes ]; then
+                if [ "$#" -lt 2 ]; then echo "--recent-minutes needs a number of minutes" >&2; exit 2; fi
+                recent_minutes="$2"; shift
+            else
+                recent_minutes="${1#--recent-minutes=}"
+            fi
+            case "$recent_minutes" in
+                ''|*[!0-9]*) echo "--recent-minutes takes a whole number of minutes (0 turns it off), got: $recent_minutes" >&2; exit 2 ;;
+            esac
+            recent_minutes=$((10#$recent_minutes)) ;;
         --base)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "--base needs a ref, such as origin/master" >&2; exit 2; fi
             want_base="$2"; shift ;;
