@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# check_env_local.sh -- check that .env.local holds only plain settings, before
+# Makefile includes it. See docs/local-development.md ("Environment Files").
+#
+# Usage:
+#   scripts/check_env_local.sh <file> <example>  check <file> against <example>
+#   scripts/check_env_local.sh --self-test       run the fixture test
+#
+# Makefile includes .env.local as make code and exports its variables to every
+# recipe, and git ignores the file, so nobody reviews it. Makefile runs this
+# check first and stops every target, dry runs included, unless it prints OK.
+#
+# Allowed lines:
+# - blank lines;
+# - `#` comments, which may be indented and must not end in a backslash;
+# - NAME=value, with NAME at the start of the line, optional blanks before the
+#   `=`, and only a plain `=` (not :=, ::=, +=, ?= or !=).
+# NAME must appear in <example> on a line that starts with NAME= or # NAME=,
+# and must not be a name make reserves (MAKE*, MFLAGS, GNUMAKEFLAGS, SHELL,
+# VPATH, CURDIR, SUFFIXES) or a make directive word.
+#
+# Values: a path variable, one whose line in <example> has a trailing comment
+# starting with `# path`, may hold any byte except `$` and ASCII control
+# characters (tab included), and must not end in a backslash. Any other
+# variable may hold only letters, digits, spaces and the characters _./:@%+,=~#-
+#
+# A NUL byte or a carriage return anywhere in the file is refused.
+#
+# Output: exactly OK, or `line N (reason); line M (reason)`. It names line
+# numbers and reasons, and never a line's text or value.
+#
+# Exit status: 0 when every line is allowed, 1 otherwise, 2 on a usage error.
+
+set -uo pipefail
+export LC_ALL=C
+
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+
+assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
+operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
+example_re='^#?[[:blank:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+path_marker_re='^[^#]*#[[:blank:]]*path([^A-Za-z0-9_]|$)'
+nonpath_re='^[A-Za-z0-9 _./:@%+,=~#-]*$'
+control_re='[[:cntrl:]]'
+newline=$'\n'
+
+reserved_name() {
+    case "$1" in
+        MAKE*|MFLAGS|GNUMAKEFLAGS|SHELL|VPATH|CURDIR|SUFFIXES) return 0 ;;
+        include|sinclude|override|export|unexport|define|endef|undefine) return 0 ;;
+        ifdef|ifndef|ifeq|ifneq|else|endif|vpath|private|load) return 0 ;;
+    esac
+    return 1
+}
+
+check() {
+    local file="$1" example="$2"
+    local listed="$newline" paths="$newline"
+    local line name value chunk newlines n i out=""
+    local -a reasons=()
+
+    note() { [ -n "${reasons[$1]:-}" ] || reasons[$1]="$2"; }
+
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        echo "cannot read the settings file $file"
+        return 1
+    fi
+    if [ ! -f "$example" ] || [ ! -r "$example" ]; then
+        echo "cannot read the example file $example"
+        return 1
+    fi
+
+    # Names the example lists, and which of them are path variables.
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line =~ $example_re ]] || continue
+        name="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        listed="$listed$name$newline"
+        if [[ $value =~ $path_marker_re ]]; then
+            paths="$paths$name$newline"
+        fi
+    done < "$example"
+
+    # NUL bytes: `read` drops them from lines, so find them separately. Each
+    # chunk is the text before the next NUL; count its newlines.
+    n=1
+    while IFS= read -r -d '' chunk; do
+        newlines="${chunk//[!$newline]/}"
+        n=$((n + ${#newlines}))
+        note "$n" "NUL byte"
+    done < "$file"
+
+    n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [[ $line == *$'\r'* ]]; then
+            note "$n" "carriage return"
+        elif [[ $line =~ ^[[:blank:]]*$ ]]; then
+            :
+        elif [[ $line =~ ^[[:blank:]]*# ]]; then
+            if [[ $line == *\\ ]]; then note "$n" "comment ends in a backslash"; fi
+        elif [[ $line =~ $assign_re ]]; then
+            name="${BASH_REMATCH[1]}"
+            value="${BASH_REMATCH[2]}"
+            if reserved_name "$name"; then
+                note "$n" "name reserved by make"
+            elif [[ $listed != *"$newline$name$newline"* ]]; then
+                note "$n" "name not listed in the example file"
+            elif [[ $paths == *"$newline$name$newline"* ]]; then
+                if [[ $value == *'$'* ]]; then
+                    note "$n" "path value contains a dollar sign"
+                elif [[ $value =~ $control_re ]]; then
+                    note "$n" "path value contains a control character"
+                elif [[ $value == *\\ ]]; then
+                    note "$n" "path value ends in a backslash"
+                fi
+            elif ! [[ $value =~ $nonpath_re ]]; then
+                note "$n" "value has a character not allowed outside path variables"
+            fi
+        elif [[ $line =~ $operator_re ]]; then
+            note "$n" "only a plain = is allowed"
+        else
+            note "$n" "not a NAME=value setting, a comment or a blank line"
+        fi
+    done < "$file"
+
+    if [ "${#reasons[@]}" = 0 ]; then
+        echo OK
+        return 0
+    fi
+    for i in "${!reasons[@]}"; do
+        out="$out${out:+; }line $i (${reasons[$i]})"
+    done
+    echo "$out"
+    return 1
+}
+
+self_test() {
+    local script root tmp out rc fails=0 hostile
+    script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    root="$(cd "$(dirname "$script")/.." && pwd)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")"
+    trap 'rm -rf "$tmp"' RETURN
+    export GIT_CONFIG_NOSYSTEM=1
+
+    ok() { echo "  ok    $1"; }
+    fail() { echo "  FAIL  $1"; fails=$((fails + 1)); }
+    # run <env-file> [example]: check a file; sets out and rc.
+    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>&1)"; rc=$?; }
+    # expect <description> <exact output>: also wants exit 1 for a refusal.
+    expect() {
+        local want_rc=1
+        [ "$2" = OK ] && want_rc=0
+        if [ "$out" = "$2" ] && [ "$rc" = "$want_rc" ]; then ok "$1"
+        else fail "$1"; echo "        got (exit $rc): $out"; echo "        want: $2"; fi
+    }
+    no_secret() {
+        if grep -q SECRET <<<"$out"; then fail "$1: a value was printed"; else ok "$1: no value printed"; fi
+    }
+
+    cat > "$tmp/example" <<'EOF'
+# Fixture example. Header lines are not settings.
+# PLAIN=               # a plain value
+# ROOT=                # path to a directory
+# OTHER=value
+# MAKEFLAGS=           # listed, but reserved by make
+# SHELL=
+# MAKEFILES=
+# VPATH=
+# override=
+EOF
+
+    echo "allowed lines:"
+    : > "$tmp/env"; run "$tmp/env"; expect "an empty file" OK
+    printf '\n   \n\t\n# comment\n   # indented comment\n\t# tab-indented $(shell x)\nPLAIN=abc\nPLAIN =x\nPLAIN\t= y\nPLAIN=\nROOT=/a/b\nOTHER=v' > "$tmp/env"
+    run "$tmp/env"; expect "blanks, comments, NAME=value and a final line without a newline" OK
+    printf 'PLAIN=A-Za-z0-9 _./:@%%+,=~#-\n' > "$tmp/env"
+    run "$tmp/env"; expect "a plain value with every allowed character" OK
+
+    echo "refused forms:"
+    printf '%s\n' \
+        'PLAIN:=SECRET' 'PLAIN::=SECRET' 'PLAIN+=SECRET' 'PLAIN ?= SECRET' 'PLAIN!=SECRET' \
+        '' 'include SECRET' '-include SECRET' 'override PLAIN=SECRET' 'export PLAIN=SECRET' \
+        'define PLAIN' 'endef' '$(eval PLAIN=SECRET)' 't: PLAIN=SECRET' 't: SECRET' \
+        $'\techo SECRET' ' PLAIN=SECRET' '# comment SECRET\' 'PLAIN' > "$tmp/env"
+    run "$tmp/env"
+    local op="only a plain = is allowed" bad="not a NAME=value setting, a comment or a blank line"
+    expect "each form is refused on its own line" "line 1 ($op); line 2 ($op); line 3 ($op); line 4 ($op); line 5 ($op); line 7 ($bad); line 8 ($bad); line 9 ($bad); line 10 ($bad); line 11 ($bad); line 12 ($bad); line 13 ($bad); line 14 ($bad); line 15 ($bad); line 16 ($bad); line 17 ($bad); line 18 (comment ends in a backslash); line 19 ($bad)"
+    no_secret "refused forms"
+    printf 'PLAIN=a\nPLAIN=`SECRET`' > "$tmp/env"
+    run "$tmp/env"; expect "a refused final line without a newline" "line 2 (value has a character not allowed outside path variables)"
+
+    echo "NUL, carriage return, missing files:"
+    printf 'PLAIN=a\nPLAIN=b\000SECRET\n\nPLAIN=d\000\000\n' > "$tmp/env"
+    run "$tmp/env"; expect "NUL bytes, by line" "line 2 (NUL byte); line 4 (NUL byte)"
+    no_secret "NUL bytes"
+    printf 'PLAIN=SECRET\r\n# comment\r\n' > "$tmp/env"
+    run "$tmp/env"; expect "carriage returns, in a setting and a comment" "line 1 (carriage return); line 2 (carriage return)"
+    run "$tmp/no-such-file"; expect "a missing file" "cannot read the settings file $tmp/no-such-file"
+    : > "$tmp/env"; run "$tmp/env" "$tmp/no-such-example"
+    expect "a missing example" "cannot read the example file $tmp/no-such-example"
+    out="$(bash "$script" "$tmp/env" 2>&1)"; rc=$?
+    if [ "$rc" = 2 ]; then ok "one argument is a usage error"; else fail "one argument is a usage error"; fi
+
+    echo "names:"
+    printf 'MAKEFLAGS=SECRET\nSHELL=/bin/sh\nMAKEFILES=x\nVPATH=x\noverride=x\nNOT_LISTED=SECRET\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "reserved names are refused even when listed; an unlisted name is refused" "line 1 (name reserved by make); line 2 (name reserved by make); line 3 (name reserved by make); line 4 (name reserved by make); line 5 (name reserved by make); line 6 (name not listed in the example file)"
+    no_secret "names"
+    printf 'BASH_ENV=/tmp/x\nSHELLOPTS=xtrace\nPS4=x\nPATH=/tmp\nGIT_CLEANUP_ARGS=--execute\nGIT_CLEANUP=x\nWORKTREE_SETUP=x\nPOST_IMAGE_ASSETS=x\n' > "$tmp/env"
+    run "$tmp/env" "$root/.env.local.example"
+    local un="name not listed in the example file"
+    expect "BASH_ENV, SHELLOPTS, PS4, PATH and the script and flag variables are not in .env.local.example" "line 1 ($un); line 2 ($un); line 3 ($un); line 4 ($un); line 5 ($un); line 6 ($un); line 7 ($un); line 8 ($un)"
+
+    echo "plain values:"
+    printf '%s\n' 'PLAIN=a`SECRET`' 'PLAIN=a;SECRET' 'PLAIN=a(SECRET)' "PLAIN=a'SECRET" 'PLAIN=a"SECRET' \
+        'PLAIN=a$SECRET' 'PLAIN=a*' 'PLAIN=a\b' 'PLAIN=a|b' 'PLAIN=a&b' $'PLAIN=a\tb' 'PLAIN=日本' > "$tmp/env"
+    run "$tmp/env"
+    local np="value has a character not allowed outside path variables"
+    expect "a backtick, ; ( ' \" \$ * \\ | & tab and non-ASCII are refused" "line 1 ($np); line 2 ($np); line 3 ($np); line 4 ($np); line 5 ($np); line 6 ($np); line 7 ($np); line 8 ($np); line 9 ($np); line 10 ($np); line 11 ($np); line 12 ($np)"
+    no_secret "plain values"
+
+    echo "path values:"
+    hostile="/data/My Box (2025)/it's \`touch SECRET\`; \"q\" & | <x> * ? [a] {b} ! ^ ~ a\\b/日本語のフォルダ"
+    printf 'ROOT=%s\nROOT = /plain/path\nROOT=\n' "$hostile" > "$tmp/env"
+    run "$tmp/env"; expect "spaces ( ) ' \" backtick ; & | * \\ and UTF-8 are accepted" OK
+    printf '%s\n' 'ROOT=/a/$(SECRET)' 'ROOT=/a/${SECRET}' $'ROOT=/a/\tSECRET' 'ROOT=/a/SECRET\' "ROOT=/a/$(printf '\001')x" "ROOT=/a/$(printf '\177')x" > "$tmp/env"
+    run "$tmp/env"
+    expect "\$, a tab, a trailing backslash and control characters are refused" "line 1 (path value contains a dollar sign); line 2 (path value contains a dollar sign); line 3 (path value contains a control character); line 4 (path value ends in a backslash); line 5 (path value contains a control character); line 6 (path value contains a control character)"
+    no_secret "path values"
+
+    echo ".env.local.example:"
+    run "$root/.env.local.example" "$root/.env.local.example"
+    expect "the example itself passes" OK
+    sed 's/^#[[:blank:]]*\([A-Za-z_][A-Za-z0-9_]*=\)/\1/' "$root/.env.local.example" > "$tmp/env"
+    run "$tmp/env" "$root/.env.local.example"
+    expect "the example with every setting uncommented, values and comments kept, passes" OK
+    sed -n 's/^#[[:blank:]]*\([A-Za-z_][A-Za-z0-9_]*=\).*/\1/p' "$root/.env.local.example" > "$tmp/env"
+    if [ -s "$tmp/env" ]; then ok "the example lists settings"; else fail "the example lists settings"; fi
+    run "$tmp/env" "$root/.env.local.example"
+    expect "the example's settings with empty values pass" OK
+
+    make_tests "$root" "$tmp"
+
+    if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL - $fails check(s) failed."; return 1; fi
+    echo "RESULT: OK - check_env_local.sh self-test passed."
+}
+
+# Run the real Makefile, in a throwaway copy, against hostile .env.local files.
+make_tests() {
+    local root="$1" tmp="$2" mk="$2/mk" dir
+    if ! command -v make >/dev/null 2>&1; then
+        echo "make: SKIP - make is not on PATH"
+        return 0
+    fi
+    mkdir -p "$mk/scripts"
+    cp "$root/Makefile" "$root/.env.local.example" "$mk/"
+    cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$mk/scripts/"
+
+    # A clean environment, so the outer make's variables do not leak in.
+    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="${TMPDIR:-/tmp}" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
+    no_marker() {
+        if [ -e "$mk/marker" ]; then fail "$1: code ran"; rm -f "$mk/marker"; else ok "$1: no code ran"; fi
+    }
+    stops() {  # stops <description> <make args...>
+        local desc="$1"; shift
+        out="$(mk "$@")"; rc=$?
+        if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out"; then ok "$desc"
+        else fail "$desc"; echo "        got (exit $rc): $out"; fi
+        no_marker "$desc"
+    }
+
+    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'):"
+    out="$(mk help)"; rc=$?
+    if [ "$rc" = 0 ]; then ok "make help without .env.local"; else fail "make help without .env.local"; echo "$out"; fi
+    printf '# a comment\n\t# $(shell touch marker)\nLINT_SKIP=ruff\n' > "$mk/.env.local"
+    out="$(mk help)"; rc=$?
+    if [ "$rc" = 0 ]; then ok "make help with plain settings"; else fail "make help with plain settings"; echo "$out"; fi
+    no_marker "a tab-indented comment with \$(shell)"
+
+    printf 'X := $(shell touch marker)\n' > "$mk/.env.local"
+    stops "X := \$(shell ...) stops make help" help
+    stops "X := \$(shell ...) stops make -n help" -n help
+    printf 'LINT_SKIP=`touch marker`\n' > "$mk/.env.local"
+    stops "a backtick in LINT_SKIP stops make help" help
+    stops "a backtick in LINT_SKIP stops make -n lint" -n lint
+    printf 'GIT_CLEANUP_ARGS=--execute\n' > "$mk/.env.local"
+    stops "GIT_CLEANUP_ARGS stops make help" help
+    stops "GIT_CLEANUP_ARGS stops make -n git-cleanup" -n git-cleanup
+    printf 'PROJECT_EXTERNAL_DATA_ROOT=$(shell touch marker)\n' > "$mk/.env.local"
+    stops "\$(shell ...) in a path value stops make setup-data" setup-data
+
+    # A directory whose name would run code if a recipe quoted it badly.
+    dir="$tmp/data/it's a (test) \`touch marker\`; touch marker; \"q\" & 日本語"
+    mkdir -p "$dir"
+    printf 'PROJECT_EXTERNAL_DATA_ROOT=%s\nPROJECT_EXAMPLE_REPO=%s\nPROJECT_RELATED_REPOS=ex:PROJECT_EXAMPLE_REPO\n' "$dir" "$dir" > "$mk/.env.local"
+    out="$(mk setup-data)"; rc=$?
+    if [ "$rc" = 0 ] && [ "$(readlink "$mk/_data")" = "$dir" ]; then ok "make setup-data links _data to a hostile path"
+    else fail "make setup-data links _data to a hostile path"; echo "        got (exit $rc): $out"; fi
+    no_marker "make setup-data"
+    out="$(mk setup-data)"; rc=$?
+    if [ "$rc" = 0 ] && ! grep -q 'stale' <<<"$out"; then ok "a second make setup-data finds the link current"
+    else fail "a second make setup-data finds the link current"; echo "        got (exit $rc): $out"; fi
+    out="$(mk setup-related-repos)"; rc=$?
+    if [ "$rc" = 0 ] && [ "$(readlink "$mk/_repos/ex")" = "$dir" ]; then ok "make setup-related-repos links _repos/ex to a hostile path"
+    else fail "make setup-related-repos links _repos/ex to a hostile path"; echo "        got (exit $rc): $out"; fi
+    no_marker "make setup-related-repos"
+
+    # A stand-in shellcheck under the hostile directory.
+    printf '#!/bin/sh\n[ "$1" = --version ] && echo "version: 0.0.0-stand-in"\nexit 0\n' > "$dir/shellcheck"
+    chmod +x "$dir/shellcheck"
+    printf 'LINT_SKIP=ruff\nLINT_SHELLCHECK=%s/shellcheck\n' "$dir" > "$mk/.env.local"
+    if (cd "$mk" && git init -q . && git add Makefile scripts) >/dev/null 2>&1; then
+        out="$(mk lint)"; rc=$?
+        if [ "$rc" = 0 ] && grep -q 'Running shellcheck 0.0.0-stand-in' <<<"$out"; then ok "make lint runs LINT_SHELLCHECK from a hostile path"
+        else fail "make lint runs LINT_SHELLCHECK from a hostile path"; echo "        got (exit $rc): $out"; fi
+        no_marker "make lint"
+    else
+        fail "could not make a git repository for the make lint check"
+    fi
+
+    rm -f "$mk/.env.local" && mkdir "$mk/.env.local"
+    out="$(mk help)"; rc=$?
+    if [ "$rc" != 0 ] && grep -q 'was not checked: cannot read' <<<"$out"; then ok "a directory named .env.local stops make help"
+    else fail "a directory named .env.local stops make help"; echo "        got (exit $rc): $out"; fi
+    rmdir "$mk/.env.local"
+
+    echo "make, a missing or broken check script:"
+    printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
+    mv "$mk/scripts/check_env_local.sh" "$mk/scripts/check_env_local.sh.off"
+    out="$(mk help)"; rc=$?
+    # GNU make 3.81 discards $(shell) output when the command exits 127, so
+    # the error is "printed nothing" there and bash's message is on stderr.
+    if [ "$rc" != 0 ] && grep -q '\.env\.local was not checked' <<<"$out"; then ok "a missing script stops make help"
+    else fail "a missing script stops make help"; echo "        got (exit $rc): $out"; fi
+    printf 'exit 0\n' > "$mk/scripts/check_env_local.sh"
+    out="$(mk help)"; rc=$?
+    if [ "$rc" != 0 ] && grep -q 'missing or broken' <<<"$out"; then ok "a script with no output stops make help"
+    else fail "a script with no output stops make help"; echo "        got (exit $rc): $out"; fi
+    printf 'echo OK; echo more\n' > "$mk/scripts/check_env_local.sh"
+    out="$(mk help)"; rc=$?
+    if [ "$rc" != 0 ]; then ok "output other than exactly OK stops make help"
+    else fail "output other than exactly OK stops make help"; echo "        got (exit $rc): $out"; fi
+}
+
+case "${1:-}" in
+    --self-test) [ $# = 1 ] || { usage >&2; exit 2; }; self_test; exit $? ;;
+    -h|--help) usage; exit 0 ;;
+esac
+[ $# = 2 ] || { usage >&2; exit 2; }
+check "$1" "$2"

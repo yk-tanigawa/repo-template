@@ -1,9 +1,38 @@
 SHELL := /bin/bash
 
+# shq quotes $1 as one shell word: it wraps the value in single quotes, writes
+# each ' as '\'' and each newline as $'\n'. Pass every setting that a recipe
+# uses through it, such as root=$(call shq,$(EXTERNAL_DATA_ROOT)), and then use
+# "$$root" in the shell.
+define SHQ_NEWLINE
+
+
+endef
+shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
+
+# .env.local guard. git ignores .env.local, so nobody reviews it, yet make reads
+# it as make code and exports its variables to every recipe. Before including
+# it, scripts/check_env_local.sh checks that it holds only blank lines,
+# comments, and NAME=value settings whose names .env.local.example lists, with
+# values in the allowed character set. Anything else stops every target, dry
+# runs included. See "Environment Files" in docs/local-development.md.
+override ENV_LOCAL_GUARD_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
+override ENV_LOCAL_GUARD_OUT := $(shell /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example) 2>&1)
+ifeq (,$(ENV_LOCAL_GUARD_OUT))
+$(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
+endif
+ifneq (OK,$(ENV_LOCAL_GUARD_OUT))
+ifeq (line,$(firstword $(ENV_LOCAL_GUARD_OUT)))
+$(error .env.local is not plain settings: $(ENV_LOCAL_GUARD_OUT). It may hold only blank lines, $(ENV_LOCAL_GUARD_HASH) comments, and NAME=value lines whose NAME .env.local.example lists; see "Environment Files" in docs/local-development.md)
+endif
+$(error .env.local was not checked: $(ENV_LOCAL_GUARD_OUT))
+endif
 include .env.local
 export
 endif
+unexport SHQ_NEWLINE shq ENV_LOCAL_GUARD_DIR ENV_LOCAL_GUARD_HASH ENV_LOCAL_GUARD_OUT
 
 EXTERNAL_DATA_ROOT ?= $(PROJECT_EXTERNAL_DATA_ROOT)
 PROJECT_RELATED_REPOS ?=
@@ -15,7 +44,7 @@ LINT_SHELLCHECK ?= shellcheck
 LINT_RUFF ?= ruff
 
 .PHONY: help setup setup-data setup-related-repos install dev build test lint format clean git-cleanup check-git-cleanup
-.PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup
+.PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup check-env-local
 
 help:
 	@echo "Available commands:"
@@ -38,6 +67,7 @@ help:
 	@echo "  make check-post-image-assets - Self-test scripts/post_image_assets.sh"
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
+	@echo "  make check-env-local - Self-test scripts/check_env_local.sh, the .env.local guard"
 
 setup: setup-data setup-related-repos
 	@echo "Add project-specific setup checks"
@@ -55,23 +85,24 @@ check-worktree-setup:
 
 setup-data:
 	@bash "$(WORKTREE_SETUP)" --hint
-	@if [ -n "$(EXTERNAL_DATA_ROOT)" ]; then \
-		if [ ! -d "$(EXTERNAL_DATA_ROOT)" ]; then \
-			echo "ERROR: external data root not found: $(EXTERNAL_DATA_ROOT)"; \
+	@root=$(call shq,$(EXTERNAL_DATA_ROOT)); \
+	if [ -n "$$root" ]; then \
+		if [ ! -d "$$root" ]; then \
+			echo "ERROR: external data root not found: $$root"; \
 			exit 1; \
 		fi; \
 		if [ -L _data ]; then \
 			current=$$(readlink _data); \
-			if [ "$$current" != "$(EXTERNAL_DATA_ROOT)" ]; then \
-				echo "Updating stale _data/ symlink: $$current -> $(EXTERNAL_DATA_ROOT)"; \
-				rm _data && ln -s "$(EXTERNAL_DATA_ROOT)" _data; \
+			if [ "$$current" != "$$root" ]; then \
+				echo "Updating stale _data/ symlink: $$current -> $$root"; \
+				rm _data && ln -s "$$root" _data; \
 			fi; \
 		elif [ -e _data ]; then \
 			echo "ERROR: '_data' exists and is not a symlink. Move it manually before re-running 'make setup'."; \
 			exit 1; \
 		else \
-			echo "Creating _data/ symlink -> $(EXTERNAL_DATA_ROOT)"; \
-			ln -s "$(EXTERNAL_DATA_ROOT)" _data; \
+			echo "Creating _data/ symlink -> $$root"; \
+			ln -s "$$root" _data; \
 		fi; \
 		echo "OK: _data/ -> $$(readlink _data)"; \
 	else \
@@ -79,9 +110,11 @@ setup-data:
 	fi
 
 setup-related-repos:
-	@if [ -n "$(PROJECT_RELATED_REPOS)" ]; then \
+	@repos=$(call shq,$(PROJECT_RELATED_REPOS)); \
+	if [ -n "$$repos" ]; then \
 		mkdir -p _repos; \
-		for spec in $(PROJECT_RELATED_REPOS); do \
+		set -f; \
+		for spec in $$repos; do \
 			name=$${spec%%:*}; \
 			var=$${spec#*:}; \
 			if [ "$$name" = "$$spec" ] || [ -z "$$name" ] || [ -z "$$var" ]; then \
@@ -138,14 +171,17 @@ dev:
 build:
 	@echo "Replace with project-specific build or render command"
 
-test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup
+test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-env-local
 	@echo "Replace with project-specific test command"
 
 lint:
-	@LINT_SKIP="$(LINT_SKIP)" LINT_SHELLCHECK="$(LINT_SHELLCHECK)" LINT_RUFF="$(LINT_RUFF)" bash scripts/lint.sh
+	@LINT_SKIP=$(call shq,$(LINT_SKIP)) LINT_SHELLCHECK=$(call shq,$(LINT_SHELLCHECK)) LINT_RUFF=$(call shq,$(LINT_RUFF)) bash scripts/lint.sh
 
 check-lint:
-	@LINT_SHELLCHECK="$(LINT_SHELLCHECK)" LINT_RUFF="$(LINT_RUFF)" bash scripts/lint.sh --self-test
+	@LINT_SHELLCHECK=$(call shq,$(LINT_SHELLCHECK)) LINT_RUFF=$(call shq,$(LINT_RUFF)) bash scripts/lint.sh --self-test
+
+check-env-local:
+	@bash scripts/check_env_local.sh --self-test
 
 format:
 	@echo "Replace with project-specific format command"
