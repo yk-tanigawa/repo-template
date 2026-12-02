@@ -10,7 +10,7 @@ Do not copy external material into tracked files unless the human maintainer exp
 
 ## Root Variable
 
-Each adopted project should choose a project-specific variable for its external root, such as `$PROJECT_EXTERNAL_DATA_ROOT`, `$PROJECT_BOX_ROOT`, or a more specific project prefix. Document that variable in `.env.local.example` and set the private machine-local value in `.env.local`.
+Each adopted project should choose a project-specific variable for its external root, such as `$PROJECT_EXTERNAL_DATA_ROOT`, `$PROJECT_BOX_ROOT`, or a more specific project prefix. Document that variable in `.env.local.example`, with a trailing comment that starts with `# path` so `make` accepts a path value, and set the private machine-local value in `.env.local`.
 
 Tracked files should reference external paths through the variable, for example:
 
