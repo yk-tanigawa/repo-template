@@ -105,7 +105,7 @@ Screenshots, plots, and rendered pages often say more than a description. A pers
 make post-image-assets IMAGE_REF=pr-42/before-after IMAGES='$(PROJECT_EXTERNAL_DATA_ROOT)/screenshots/before.png $(PROJECT_EXTERNAL_DATA_ROOT)/screenshots/after.png'
 ```
 
-`make` fills in `$(PROJECT_EXTERNAL_DATA_ROOT)` from `.env.local`. Keep the single quotes, so the shell passes it through unchanged.
+`make` fills in `$(PROJECT_EXTERNAL_DATA_ROOT)` from `.env.local` and passes each file to the script as one quoted word, so a root with spaces, quotes or parentheses works. Keep the single quotes, so the shell passes it through unchanged. A file name of its own must not contain spaces, because `make` splits `IMAGES` at spaces.
 
 - **How it works.** The script commits the images on their own, in a commit with no parent, and pushes it to `refs/assets/<IMAGE_REF>`. A normal `git clone` fetches only branches and tags, so the images never enlarge clones or appear on any branch. The ref keeps the commit from being garbage collected, so the image links keep working.
 - **What it prints.** Markdown for the comment. Each image links to the commit, followed by its source path written as `$PROJECT_EXTERNAL_DATA_ROOT/<relative path>`. Paste it into the comment and keep the source lines: if the images ever stop showing, that path finds the file to regenerate or post again. Say next to the images how they were made, such as the command, the commit, or the run.

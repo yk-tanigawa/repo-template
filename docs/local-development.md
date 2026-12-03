@@ -26,6 +26,29 @@ Store API keys, tokens, and passwords with the mechanism the tool already provid
 
 If the project uses an external Box, Drive, raw-data, private-data, or other external root, document the root variable in `.env.local.example` and keep the private value in `.env.local`. Projects may expose that root through an ignored `_data/` symlink for local browsing. See `docs/external-data-layout.md`.
 
+### The .env.local Format
+
+git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code and exports its variables to every recipe. A line such as `X := $(shell ...)` would run during `make help`, a backtick in a value could run inside a recipe, and a setting such as `GIT_CLEANUP_ARGS=--execute` would turn a dry run into a deletion. So before including the file, `Makefile` runs `scripts/check_env_local.sh .env.local .env.local.example` and stops every target, dry runs (`make -n`) included, unless the check prints `OK`. The error names the refused line numbers and reasons, never the values.
+
+`.env.local` may hold only:
+
+- blank lines;
+- `#` comments, which may be indented and must not end in a backslash;
+- `NAME=value` settings, with `NAME` at the start of the line, optional blanks before the `=`, and only a plain `=` (not `:=`, `::=`, `+=`, `?=` or `!=`).
+
+`include`, `override`, `export`, `define`, `$(eval ...)`, target-specific settings, rules, recipe lines, a NUL byte and a carriage return (Windows line endings) are refused.
+
+**Names.** `NAME` must appear in `.env.local.example` on a line that starts with `NAME=` or `# NAME=`. Names that make reserves (`MAKE*`, `MFLAGS`, `GNUMAKEFLAGS`, `SHELL`, `VPATH`, `CURDIR`, `SUFFIXES`) and make directive words are refused even when listed. Script paths and the destructive `GIT_CLEANUP_ARGS=--execute` flag are deliberately not listed, so they can be given only on the command line. To add a variable, add its line to `.env.local.example`.
+
+**Values.** There are two classes:
+
+- A **path variable** is one whose line in `.env.local.example` has a trailing comment starting with `# path`, such as `# PROJECT_PYTHON=  # path to the python interpreter`. Its value may hold any character except `$`, a tab or another ASCII control character, and a trailing backslash. Spaces, quotes, parentheses, `&`, `;` and non-ASCII folder names, such as Japanese, are accepted. This is safe only because every recipe that uses a setting passes it through the `shq` quoting helper in `Makefile`, as in `root=$(call shq,$(EXTERNAL_DATA_ROOT))` followed by `"$$root"`. Keep to that pattern in new recipes.
+- **Any other variable** may hold only letters, digits, spaces and the characters `_ . / : @ % + , = ~ # -`.
+
+Write values without quotes, because make keeps quote characters as part of the value. A `#` starts a make comment, so a value ends at the first `#`.
+
+`make check-env-local` runs the checker's self-test, which covers each refused form, both value classes, `.env.local.example` checking against itself, and hostile `.env.local` files run through a throwaway copy of `Makefile`. `make test` runs it.
+
 ## Related Repositories
 
 When a project needs local context from another repository, expose that clone through an ignored `_repos/[repo-name]` symlink and document its machine-specific path with a variable in `.env.local.example`. The template keeps `_repos/README.md` tracked so fresh clones have the directory and its local-use guidance, while all local symlinks under `_repos/` remain ignored.
@@ -170,6 +193,7 @@ Document the underlying commands here after adoption.
 | `make check-post-image-assets` | `scripts/post_image_assets.sh --self-test` | Fixture test on a throwaway repository and image root. `make test` runs it |
 | `make check-lint` | `scripts/lint.sh --self-test` | Fixture test on a throwaway repository: which files are checked, a finding from each tool, and both ways of skipping. Checks that need a missing tool are not run, and the test says so. `make test` runs it |
 | `make check-worktree-setup` | `scripts/worktree_setup.sh --self-test` | Fixture test on a throwaway repository with two linked worktrees: the copy is made from a subdirectory and matches the main worktree's file, its contents are not printed, an existing `.env.local` is not overwritten, the main worktree has nothing to copy, a main worktree without `.env.local` is reported, and the `--hint` output. `make test` runs it |
+| `make check-env-local` | `scripts/check_env_local.sh --self-test` | Fixture test of the `.env.local` check that runs before every target: each refused form with line numbers and no values printed, NUL and carriage return, reserved and unlisted names, both value classes, `.env.local.example` against itself, and a throwaway copy of `Makefile` where hostile `.env.local` files stop `make help` and `make -n`, hostile path values reach `setup-data`, `setup-related-repos` and `lint` without running code, and a missing or broken check script stops the run. See [The .env.local Format](#the-envlocal-format). `make test` runs it |
 
 If an agent discovers a command that should be reused, it should add or update a `Makefile` target rather than relying on a one-off shell command in future work.
 
@@ -201,6 +225,8 @@ make git-cleanup                                    # dry run
 make git-cleanup GIT_CLEANUP_ARGS=--execute         # delete what the dry run marked DELETE
 make git-cleanup GIT_CLEANUP_ARGS='--base origin/master'   # a checkout whose default branch is master
 ```
+
+Set `GIT_CLEANUP_ARGS` on the command line. `make` refuses it in `.env.local`, so a stored `--execute` cannot turn the dry run into a deletion.
 
 - **Base branch.** Branches are compared with a remote-tracking branch, the base, chosen in this order: `--base`, for example `--base origin/master`; the `GIT_CLEANUP_BASE` environment variable, for example `GIT_CLEANUP_BASE=upstream/trunk` in `.env.local`; `origin/main`; and the branch that `origin/HEAD` points to. `origin/HEAD` records the remote's default branch; `git clone` sets it, and `git fetch` also does since git 2.48. The script stops if none of these resolves, or if the chosen base is not a remote-tracking branch, such as a local branch or a commit. The first lines of the output name the base used. Below, `main` and `origin/main` mean the base.
 - **What counts as merged.** A branch or worktree is deleted only when every commit on it is in `origin/main`, either as an ancestor or as the same change applied again (`git cherry`). A branch rebased before merging therefore counts. A squash merge of several commits does not, because it makes one new commit out of many, so its branch shows as unmerged. Projects that squash-merge will see such branches listed as unmerged and should read the listed commits before deleting.
