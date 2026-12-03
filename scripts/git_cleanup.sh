@@ -128,8 +128,9 @@ contains_line() { grep -qxF -- "$2" <<<"$1"; }
 # Every check fails safe: when it cannot decide, the worktree is kept.
 #
 # Batch jobs: sched is slurm, sge or none. job_ids lists the user's running and
-# pending jobs; job_cache/<id> holds the text searched for a worktree path. A
-# job's directory, command and script do not change, so each id is read once.
+# pending jobs; job_cache/<id> holds the text searched for a worktree path, and
+# job_cache/<id>.dirs the paths the job runs from, resolved once (see
+# cache_job_dirs). The cache lasts one run, so each id is read once.
 sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why=""
 recent_minutes=60
 # Processes: proc_state is ok, none (no /proc, as on macOS) or failed.
@@ -152,14 +153,20 @@ detect_scheduler() {
     sched_user="${USER:-$(id -un)}"
 }
 
-# Print the readable regular file $1, at most 1 MB of it.
-cat_small() { if [ -f "$1" ] && [ -r "$1" ]; then head -c 1000000 "$1"; fi; }
+# Print the readable regular text file $1, at most 1 MB of it. A binary, such
+# as the program of a `qsub -b y` or interactive job, is skipped: it holds no
+# `cd`, and its bytes would make grep treat the whole job text as binary.
+cat_small() {
+    if [ -f "$1" ] && [ -r "$1" ] && { [ ! -s "$1" ] || grep -Iq . "$1" 2>/dev/null; }; then
+        head -c 1000000 "$1"
+    fi
+}
 
 # Read the job list again, and the details of any id not seen before. On a
 # failed or unexpected answer, set job_query_failed (with job_fail_why) so that
 # no worktree is deleted blind.
 refresh_jobs() {
-    local id ids f wd cmd bad err="$job_cache/sched.err"
+    local id ids f wd cmd bad line wdir err="$job_cache/sched.err"
     job_query_failed=0 job_fail_why="" job_ids=""
     case "$sched" in
         slurm)
@@ -174,8 +181,11 @@ refresh_jobs() {
             if [ -n "$bad" ]; then
                 job_query_failed=1 job_fail_why="squeue printed a line that is not a job: $(head -n 1 <<<"$bad")"; return 0
             fi
-            while IFS=$'\t' read -r id wd cmd; do
-                [ -n "$id" ] || continue
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                # Split by hand: read with IFS=tab would merge an empty %Z.
+                id="${line%%$'\t'*}" line="${line#*$'\t'}"
+                wd="${line%%$'\t'*}" cmd="${line#*$'\t'}"
                 job_ids="$job_ids $id"
                 f="$job_cache/$id"
                 [ -e "$f" ] && continue
@@ -188,7 +198,7 @@ refresh_jobs() {
                     else
                         scontrol write batch_script "$id" - 2>/dev/null || true
                     fi
-                } > "$f.tmp" && mv "$f.tmp" "$f"
+                } > "$f.tmp" && mv "$f.tmp" "$f" && cache_job_dirs "$f"
             done <<<"$ids" ;;
         sge)
             if ! ids="$(qstat -u "$sched_user" 2>"$err")"; then
@@ -205,17 +215,25 @@ refresh_jobs() {
             fi
             ids="$(awk 'NR > 2 && $1 ~ /^[0-9]+$/ { print $1 }' <<<"$ids" | sort -u)"
             for id in $ids; do
-                job_ids="$job_ids $id"
                 f="$job_cache/$id"
-                [ -e "$f" ] && continue
+                if [ -e "$f" ]; then job_ids="$job_ids $id"; continue; fi
                 # cwd:, script_file: and the script file.
                 if ! qstat -j "$id" > "$f.tmp" 2>"$err"; then
                     rm -f "$f.tmp"
+                    # A job that ended since `qstat -u` is no longer in use.
+                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then continue; fi
                     job_query_failed=1 job_fail_why="qstat -j $id failed: $(head -n 1 "$err")"; return 0
                 fi
                 cmd="$(awk -F': *' '$1 == "script_file" { print $2; exit }' "$f.tmp")"
+                case "$cmd" in
+                    /*|"") ;;
+                    *)  # relative to the directory qsub ran in
+                        wdir="$(awk -F': *' '$1 == "sge_o_workdir" { print $2; exit }' "$f.tmp")"
+                        [ -n "$wdir" ] && cmd="$wdir/$cmd" ;;
+                esac
                 cat_small "$cmd" >> "$f.tmp" || true
-                mv "$f.tmp" "$f"
+                mv "$f.tmp" "$f" && cache_job_dirs "$f"
+                job_ids="$job_ids $id"
             done ;;
         *) return 0 ;;
     esac
@@ -234,14 +252,21 @@ path_re() {
 # keeps the worktree.
 path_in_file() {
     local rc=0
-    grep -qE "$(path_re "$1")" "$2" 2>/dev/null || rc=$?
+    grep -qaE "$(path_re "$1")" "$2" 2>/dev/null || rc=$?
     [ "$rc" != 1 ]
 }
 
 # Print the physical form of the absolute path $1, which need not exist: its
 # longest existing directory prefix resolved with pwd -P, then the rest.
 resolve_path() {
-    local d="$1" tail=""
+    local d="$1" tail="" l n=0
+    # A symlink to a file, such as a batch script, is followed here; pwd -P
+    # below resolves the directories.
+    while [ -L "$d" ] && [ ! -d "$d" ] && [ "$n" -lt 40 ]; do
+        l="$(readlink "$d")" || break
+        case "$l" in /*) d="$l" ;; *) d="${d%/*}/$l" ;; esac
+        n=$((n + 1))
+    done
     while [ -n "$d" ] && [ ! -d "$d" ]; do tail="/${d##*/}$tail"; d="${d%/*}"; done
     d="$(cd "${d:-/}" 2>/dev/null && pwd -P)" || return 1
     printf '%s%s\n' "${d%/}" "$tail"
@@ -251,12 +276,26 @@ resolve_path() {
 # WorkDir= and Command=, Grid Engine's cwd: and script_file:, and the script's
 # `#SBATCH --chdir` (or -D) and `#$ -wd` lines.
 job_dirs() {
+    # A directive's path: "quoted", 'quoted' (spaces allowed), or one word.
+    local arg="(\"([^\"]*)\"|'([^']*)'|([^\"'[:space:]][^[:space:]]*))"
     {
-        grep -oE '(^|[[:space:]])(WorkDir|Command)=[^[:space:]]+' "$1" | sed -E 's/^[[:space:]]*[A-Za-z]+=//'
+        sed -n -e '1,2s/^WorkDir=//p' -e '1,2s/^Command=//p' "$1"
         awk -F': *' '$1 == "cwd" || $1 == "script_file" { print $2 }' "$1"
-        sed -nE 's/^#SBATCH[[:space:]]+(--chdir=|--chdir[[:space:]]+|-D[[:space:]]*)([^[:space:]]+).*/\2/p' "$1"
-        sed -nE 's/^#\$[[:space:]]+-wd[[:space:]]+([^[:space:]]+).*/\1/p' "$1"
-    } 2>/dev/null | tr -d "\"'" | sort -u
+        sed -nE "s/^#SBATCH[[:space:]]+(--chdir=|--chdir[[:space:]]+|-D[[:space:]]*)$arg.*/\\3\\4\\5/p" "$1"
+        sed -nE "s/^#\\\$[[:space:]]+-wd[[:space:]]+$arg.*/\\2\\3\\4/p" "$1"
+    } 2>/dev/null | sort -u
+}
+
+# Write job_cache/<id>.dirs: "<path>\t<physical path>" for each absolute path
+# job_dirs finds in job_cache/<id> ($1). Done once per job, so that job_using
+# does not start a resolve for every job and worktree pair.
+cache_job_dirs() {
+    local tok r
+    while IFS= read -r tok; do
+        case "$tok" in /*) ;; *) continue ;; esac
+        r="$(resolve_path "$tok")" || continue
+        printf '%s\t%s\n' "$tok" "$r"
+    done < <(job_dirs "$1") > "$1.dirs"
 }
 
 # Print "<id> (<why>)" for a job that uses worktree $1, and return 0.
@@ -267,31 +306,38 @@ job_dirs() {
 #     name it through a symlink, such as a /tmp that is a link to another
 #     disk, or a link in the home directory to project storage.
 job_using() {
-    local id f phys tok r
+    local id phys tok r hits rc=0
+    [ -n "$job_ids" ] || return 1
     phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
     for id in $job_ids; do
-        f="$job_cache/$id"
-        while IFS= read -r tok; do
-            case "$tok" in /*) ;; *) continue ;; esac
-            r="$(resolve_path "$tok")" || continue
+        while IFS=$'\t' read -r tok r; do
             case "$r" in
                 "$phys"|"$phys"/*) echo "$id (runs from $tok)"; return 0 ;;
             esac
-        done < <(job_dirs "$f")
+        done < "$job_cache/$id.dirs" || { echo "$id (its paths could not be read)"; return 0; }
     done
-    for id in $job_ids; do
-        f="$job_cache/$id"
-        if path_in_file "$1" "$f" || { [ "$phys" != "$1" ] && path_in_file "$phys" "$f"; }; then
-            echo "$id (its script names it)"
-            return 0
-        fi
-        while IFS= read -r tok; do
-            r="$(resolve_path "$tok")" || continue
-            case "$r" in
-                "$phys"|"$phys"/*) echo "$id (its script names it)"; return 0 ;;
-            esac
-        done < <(grep -oE '/[A-Za-z0-9._/+@,~-]+' "$f" | grep -F -- "/${phys##*/}" | sort -u)
-    done
+    # One grep over every job's text; the ids are numbers, so the file
+    # names need no quoting. -a: a stray binary byte must not hide a match.
+    # shellcheck disable=SC2086
+    hits="$(cd "$job_cache" && grep -laE -e "$(path_re "$1")" -e "$(path_re "$phys")" -- $job_ids 2>/dev/null)" || rc=$?
+    case "$rc" in
+        0) echo "${hits%%$'\n'*} (its script names it)"; return 0 ;;
+        1) ;;
+        *) echo "? (the job texts could not be searched)"; return 0 ;;
+    esac
+    # Paths that contain the worktree's name, resolved: a `cd` through a
+    # symlink. A link with another name is not followed, to keep this cheap;
+    # docs/local-development.md lists it among what is not seen.
+    # shellcheck disable=SC2086
+    hits="$(cd "$job_cache" && grep -oaHE '/[A-Za-z0-9._/+@,~-]+' -- $job_ids 2>/dev/null | grep -F -- "/${phys##*/}" | sort -u)" || true
+    while IFS= read -r tok; do
+        [ -n "$tok" ] || continue
+        id="${tok%%:*}" tok="${tok#*:}"
+        r="$(resolve_path "$tok")" || continue
+        case "$r" in
+            "$phys"|"$phys"/*) echo "$id (its script names it)"; return 0 ;;
+        esac
+    done <<<"$hits"
     return 1
 }
 
@@ -311,8 +357,11 @@ refresh_procs() {
     fi
     while IFS= read -r p; do
         [ "$p" = "$proc_root/$$" ] && continue
-        cwd="$(readlink "$p/cwd" 2>/dev/null)" || continue   # ended, or not readable
+        # An unreadable cwd (a process that ended, or one such as ssh that
+        # the kernel hides) still leaves its command line to check.
+        cwd="$(readlink "$p/cwd" 2>/dev/null)" || cwd=""
         cmd="$(tr '\0\t\n' '   ' < "$p/cmdline" 2>/dev/null)" || cmd=""
+        [ -n "$cwd$cmd" ] || continue   # ended
         printf '%s\t%s\t%s\n' "${p##*/}" "$cwd" "$cmd" >> "$out"
     done <<<"$pids"
 }
@@ -326,6 +375,7 @@ proc_using() {
     [ "$proc_state" = ok ] || return 1
     phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
     while IFS=$'\t' read -r pid cwd cmd; do
+        [ -n "$cwd" ] || continue
         case "$cwd" in
             "$phys"|"$phys"/*|"$1"|"$1"/*) echo "$pid (${cmd%% *}, working directory)"; return 0 ;;
         esac
@@ -985,19 +1035,31 @@ self_test() {
     #         (cur2 -> wt-ghc2). Neither path contains the worktree's name, so
     #         only the "runs from" check finds them.
     #   4545: listed from the second squeue call on, WorkDir wt-late.
-    # Grid Engine job 777 has cwd: wt-sge. wt-job, a prefix of wt-job-2, is
+    #   4646: WorkDir "my link/src", with a space, my link -> wt-sp.
+    #   4747: its command is flink.sh, a symlink to a file in wt-flink.
+    #   4848: its script has --chdir="q link/src", quoted, q link -> wt-qchd.
+    #   4949: WorkDir cur3 (-> wt-bin), and its command is a binary, whose
+    #         bytes must not hide the WorkDir.
+    # Grid Engine job 777 has cwd: wt-sge; 778 ends before `qstat -j`; 779's
+    # script_file is relative to its sge_o_workdir and cds to wt-sgerel. wt-job, a prefix of wt-job-2, is
     # named by no job. Where $tmp is itself behind a symlink, every stub path
     # is one too.
     (
         set -e
         cd "$tmp/work"
-        for w in wt-old wt-job wt-job-2 wt-cmdfile wt-script wt-late wt-sge wt-code wt-ghc2 wt-proc wt-pcmd; do
+        for w in wt-old wt-job wt-job-2 wt-cmdfile wt-script wt-late wt-sge wt-code wt-ghc2 wt-proc wt-pcmd \
+            wt-sp wt-flink wt-qchd wt-bin wt-sgerel; do
             git worktree add -q --detach "$tmp/$w" main
         done
         mkdir -p "$tmp/logs" "$tmp/out/jobs/20261202-000000-abc123" "$tmp/fakeproc" \
             "$tmp/bin-slurm" "$tmp/bin-sge" "$tmp/bin-fail" "$tmp/bin-bad" "$tmp/bin-wrap"
         ln -s . "$tmp/link"   # job 4343 names wt-script through this symlink
         ln -s wt-code "$tmp/current" && ln -s wt-ghc2 "$tmp/cur2"
+        ln -s wt-sp "$tmp/my link" && ln -s wt-qchd "$tmp/q link" && ln -s wt-bin "$tmp/cur3"
+        ln -s wt-flink/run.sh "$tmp/flink.sh"
+        printf '#!/bin/bash\n#SBATCH --chdir="%s/q link/src"\n./run.sh\n' "$tmp" > "$tmp/logs/job4848.sh"
+        cp "$(command -v true)" "$tmp/logs/prog" && chmod +x "$tmp/logs/prog"
+        mkdir -p "$tmp/sgehome" && printf '#!/bin/sh\ncd %s/wt-sgerel\n' "$tmp" > "$tmp/sgehome/rel.sh"
         printf '#!/bin/bash\ncd %s/wt-cmdfile\n./run.sh\n' "$tmp" > "$tmp/logs/job4242.sbatch.sh"
         jd="$tmp/out/jobs/20261202-000000-abc123"
         printf '#!/bin/bash\n#SBATCH --job-name=job-1\n#SBATCH --chdir=%s/cur2/src\n#SBATCH --output=%s/logs/x.log\nset -euo pipefail\n./run.sh\n' \
@@ -1012,6 +1074,10 @@ printf '4242\t%s/wt-job-2\t%s/logs/job4242.sbatch.sh\n' "$T" "$T"
 printf '4343\t/elsewhere\t/elsewhere/b.sh\n'
 printf '4444\t%s/current/src\t%s/out/jobs/20261202-000000-abc123/job.sbatch.sh\n' "$T" "$T"
 if [ "$n" -gt 1 ]; then printf '4545\t%s/wt-late\t/elsewhere/c.sh\n' "$T"; fi
+printf '4646\t%s/my link/src\t/elsewhere/d.sh\n' "$T"
+printf '4747\t/elsewhere\t%s/flink.sh\n' "$T"
+printf '4848\t/elsewhere\t%s/logs/job4848.sh\n' "$T"
+printf '4949\t%s/cur3\t%s/logs/prog\n' "$T" "$T"
 EOF
         cat > "$tmp/bin-slurm/scontrol" <<'EOF'
 #!/bin/sh
@@ -1026,9 +1092,14 @@ EOF
 #!/bin/sh
 T=@TMP@
 if [ "$1" = -u ]; then
-    printf 'job-ID  prior  name  user  state\n------------------------------\n    777 0.5 a u r\n'
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    777 0.5 a u r\n    778 0.5 b u r\n    779 0.5 c u qw\n'
 elif [ "$1" = -j ] && [ "$2" = 777 ]; then
     printf 'job_number:  777\ncwd:  %s/wt-sge\nscript_file:  /elsewhere/a.sh\n' "$T"
+elif [ "$1" = -j ] && [ "$2" = 779 ]; then
+    printf 'job_number:  779\nsge_o_workdir:  %s/sgehome\ncwd:  /elsewhere\nscript_file:  rel.sh\n' "$T"
+else
+    printf 'Following jobs do not exist: \n%s\n' "$2" >&2
+    exit 1
 fi
 EOF
         printf '#!/bin/sh\necho "squeue: error: cannot reach slurmctld" >&2\nexit 1\n' > "$tmp/bin-fail/squeue"
@@ -1061,12 +1132,16 @@ EOF
     echo "in use: stub Slurm (squeue, scontrol):"
     rm -f "$tmp/bin-slurm/calls"
     out="$(PATH="$tmp/bin-slurm:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" 2>&1)"
-    expect "jobs are counted" 'batch jobs: 3 running or pending job\(s\) of .* checked with squeue'
+    expect "jobs are counted" 'batch jobs: 7 running or pending job\(s\) of .* checked with squeue'
     expect "worktree in a job's WorkDir is kept" 'KEEP    .*/wt-job-2  \[\(detached\)\] .*in use by job 4242 \(runs from .*/wt-job-2\)$'
     expect "worktree named in a job's command file is kept" 'KEEP    .*/wt-cmdfile  .*in use by job 4242 \(its script names it\)$'
     expect "worktree named in a job's batch script (scontrol) is kept" 'KEEP    .*/wt-script  .*in use by job 4343 \(its script names it\)$'
     expect "worktree its WorkDir resolves into is kept" 'KEEP    .*/wt-code  .*in use by job 4444 \(runs from .*/current/src\)$'
     expect "worktree its --chdir resolves into is kept" 'KEEP    .*/wt-ghc2  .*in use by job 4444 \(runs from .*/cur2/src\)$'
+    expect "worktree a WorkDir with a space resolves into is kept" 'KEEP    .*/wt-sp  .*in use by job 4646 \(runs from .*/my link/src\)$'
+    expect "worktree a command symlink points into is kept" 'KEEP    .*/wt-flink  .*in use by job 4747 \(runs from .*/flink.sh\)$'
+    expect "worktree a quoted --chdir with a space resolves into is kept" 'KEEP    .*/wt-qchd  .*in use by job 4848 \(runs from .*/q link/src\)$'
+    expect "worktree a binary job's WorkDir resolves into is kept" 'KEEP    .*/wt-bin  .*in use by job 4949 \(runs from .*/cur3\)$'
     expect "prefix of a job's worktree is deleted" 'DELETE  .*/wt-job  \[\(detached\)\]'
     expect "an unused worktree is deleted" 'DELETE  .*/wt-old  \[\(detached\)\] clean, all commits in origin/main$'
     expect "a job not yet listed does not keep its worktree" 'DELETE  .*/wt-late  '
@@ -1074,8 +1149,9 @@ EOF
 
     echo "in use: stub Grid Engine (qstat):"
     out="$(PATH="$tmp/bin-sge:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
-    expect "jobs checked with qstat" 'batch jobs: 1 running or pending job\(s\) of .* checked with qstat'
+    expect "a job that ended before qstat -j is skipped" 'batch jobs: 2 running or pending job\(s\) of .* checked with qstat'
     expect "worktree in a job's cwd is kept" 'KEEP    .*/wt-sge  .*in use by job 777 \(runs from .*/wt-sge\)$'
+    expect "worktree a relative script_file names is kept" 'KEEP    .*/wt-sgerel  .*in use by job 779 \(its script names it\)$'
     expect "other worktrees are deleted" 'DELETE  .*/wt-job-2  '
 
     echo "in use: squeue fails:"
@@ -1095,8 +1171,10 @@ EOF
     echo "in use: processes:"
     if [ -r "/proc/$$/cmdline" ]; then
         local p1 p2 _
-        (cd "$tmp/wt-proc" && exec sleep 300) & p1=$!
-        (cd "$tmp" && exec sh -c 'sleep 300; :' "$tmp/wt-pcmd/run.sh") & p2=$!
+        # Output to /dev/null: sh's sleep outlives the kill of p2 and would
+        # hold the caller's pipe open until it ends.
+        (cd "$tmp/wt-proc" && exec sleep 60) >/dev/null 2>&1 & p1=$!
+        (cd "$tmp" && exec sh -c 'sleep 60; :' "$tmp/wt-pcmd/run.sh") >/dev/null 2>&1 & p2=$!
         for _ in $(seq 1 50); do
             if [ "$(readlink "/proc/$p1/cwd" 2>/dev/null)" = "$(cd "$tmp/wt-proc" && pwd -P)" ] \
                 && grep -q wt-pcmd "/proc/$p2/cmdline" 2>/dev/null; then break; fi
@@ -1124,10 +1202,10 @@ EOF
     expect "a job that appears before deletion keeps its worktree" 'kept worktree .*/wt-late: in use by job 4545 \(runs from .*/wt-late\) \(checked again before deleting\)'
     expect "old worktree is removed" 'removed worktree .*/wt-old$'
     expect "prefix worktree is removed" 'removed worktree .*/wt-job$'
-    for w in wt-fresh wt-job-2 wt-cmdfile wt-script wt-late wt-code wt-ghc2; do
+    for w in wt-fresh wt-job-2 wt-cmdfile wt-script wt-late wt-code wt-ghc2 wt-sp wt-flink wt-qchd wt-bin; do
         if [ -d "$tmp/$w" ]; then echo "  ok    $w kept"; else echo "  FAIL  $w should be kept"; fails=$((fails + 1)); fi
     done
-    for w in wt-old wt-job wt-sge wt-proc wt-pcmd; do
+    for w in wt-old wt-job wt-sge wt-sgerel wt-proc wt-pcmd; do
         if [ -d "$tmp/$w" ]; then echo "  FAIL  $w should be removed"; fails=$((fails + 1)); else echo "  ok    $w removed"; fi
     done
     expect_ref present fresh
