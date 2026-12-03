@@ -154,35 +154,61 @@ def _parse_key_path(text):
     return parts
 
 
+class _Incomplete(Exception):
+    """The value continues on the next line (an open array)."""
+
+
 def _parse_value(text, pos=0):
-    """Parse one value starting at text[pos]; return (value, next_pos)."""
-    while pos < len(text) and text[pos] in " \t\n,":
+    """Parse one value starting at text[pos]; return (value, next_pos).
+
+    Raises _Incomplete when text ends inside an array, and ConfigError for
+    anything outside the subset."""
+    while pos < len(text) and text[pos] in " \t\n":
         pos += 1
+    if pos >= len(text):
+        raise _Incomplete()
     c = text[pos]
     if c == '"':
         out, i = [], pos + 1
         esc = {"n": "\n", "t": "\t", '"': '"', "\\": "\\"}
-        while text[i] != '"':
+        while True:
+            if i >= len(text) or text[i] == "\n":
+                raise ConfigError("unterminated string: %r" % text[pos:pos + 30])
+            if text[i] == '"':
+                return "".join(out), i + 1
             if text[i] == "\\":
+                if i + 1 >= len(text):
+                    raise ConfigError("unterminated string: %r" % text[pos:pos + 30])
                 out.append(esc.get(text[i + 1], text[i + 1]))
                 i += 2
             else:
                 out.append(text[i])
                 i += 1
-        return "".join(out), i + 1
     if c == "'":
-        j = text.index("'", pos + 1)
+        j, nl = text.find("'", pos + 1), text.find("\n", pos + 1)
+        if j == -1 or (nl != -1 and nl < j):
+            raise ConfigError("unterminated string: %r" % text[pos:pos + 30])
         return text[pos + 1:j], j + 1
     if c == "[":
         items, i = [], pos + 1
         while True:
-            while i < len(text) and text[i] in " \t\n,":
+            while i < len(text) and text[i] in " \t\n":
                 i += 1
+            if i >= len(text):
+                raise _Incomplete()
             if text[i] == "]":
                 return items, i + 1
             value, i = _parse_value(text, i)
             items.append(value)
-    m = re.match(r"(true|false|[-+]?\d+(\.\d+)?)", text[pos:])
+            while i < len(text) and text[i] in " \t\n":
+                i += 1
+            if i >= len(text):
+                raise _Incomplete()
+            if text[i] == ",":
+                i += 1
+            elif text[i] != "]":
+                raise ConfigError("expected , or ] in an array: %r" % text[i:i + 30])
+    m = re.match(r"(true|false|[-+]?\d+(\.\d+)?)(?![\w.])", text[pos:])
     if not m:
         raise ConfigError("unsupported value: %r" % text[pos:pos + 30])
     word = m.group(0)
@@ -202,6 +228,8 @@ def parse_toml_subset(text):
         if not line:
             continue
         if line.startswith("[["):
+            if not line.endswith("]]"):
+                raise ConfigError("bad table header: %r" % line)
             keys = _parse_key_path(line[2:-2])
             parent = data
             for k in keys[:-1]:
@@ -210,6 +238,8 @@ def parse_toml_subset(text):
             parent.setdefault(keys[-1], []).append(table)
             continue
         if line.startswith("["):
+            if not line.endswith("]"):
+                raise ConfigError("bad table header: %r" % line)
             table = data
             for k in _parse_key_path(line[1:-1]):
                 table = table.setdefault(k, {})
@@ -217,16 +247,26 @@ def parse_toml_subset(text):
         if "=" not in line:
             raise ConfigError("expected key = value: %r" % line)
         key_text, value_text = line.split("=", 1)
-        value_text = value_text.strip()
-        # A multi-line array continues until its brackets balance.
-        while value_text.count("[") > value_text.count("]") and i < len(lines):
-            value_text += "\n" + _strip_comment(lines[i])
-            i += 1
         keys = _parse_key_path(key_text)
+        if not keys:
+            raise ConfigError("expected key = value: %r" % line)
+        # A multi-line array continues until it is complete; brackets inside
+        # strings do not count, because the value is parsed, not counted.
+        while True:
+            try:
+                value, end = _parse_value(value_text)
+                break
+            except _Incomplete:
+                if i >= len(lines):
+                    raise ConfigError("value of %s is not complete at the end of the file" % ".".join(keys))
+                value_text += "\n" + _strip_comment(lines[i])
+                i += 1
+        if value_text[end:].strip():
+            raise ConfigError("unexpected text after the value of %s: %r" % (".".join(keys), value_text[end:].strip()[:30]))
         target = table
         for k in keys[:-1]:
             target = target.setdefault(k, {})
-        target[keys[-1]], _ = _parse_value(value_text)
+        target[keys[-1]] = value
     return data
 
 
@@ -236,21 +276,67 @@ def load_config(path):
         with open(path, "rb") as f:
             raw = f.read()
         try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ConfigError("%s is not UTF-8: %s" % (path, e))
+        try:
             import tomllib  # Python 3.11+
-            loaded = tomllib.loads(raw.decode("utf-8"))
         except ImportError:
-            loaded = parse_toml_subset(raw.decode("utf-8"))
+            loaded = parse_toml_subset(text)
+        else:
+            try:
+                loaded = tomllib.loads(text)
+            except tomllib.TOMLDecodeError as e:
+                raise ConfigError("%s: %s" % (path, e))
         for section, values in loaded.items():
             if section not in DEFAULT_CONFIG:
                 raise ConfigError("unknown section [%s] in %s" % (section, path))
             for key, value in values.items():
                 if key not in DEFAULT_CONFIG[section]:
                     raise ConfigError("unknown key %s.%s in %s" % (section, key, path))
+                check_type("%s.%s" % (section, key), value, DEFAULT_CONFIG[section][key])
                 config[section][key] = value
     for check in config["report"]["fail_on"]:
         if check not in ALL_CHECKS:
             raise ConfigError("unknown check in fail_on: %s" % check)
+    for lim in config["pointers"]["limit"]:
+        if not isinstance(lim, dict):
+            raise ConfigError("pointers.limit entries must be tables")
+        for key, value in lim.items():
+            if key not in LIMIT_KEYS:
+                raise ConfigError("unknown key %s in [[pointers.limit]]" % key)
+            check_type("pointers.limit.%s" % key, value, LIMIT_KEYS[key])
+        for check in lim.get("skip_checks", []):
+            if check not in ALL_CHECKS:
+                raise ConfigError("unknown check in skip_checks: %s" % check)
+    for key in ("scan.generated_marker", "pointers.decision_pattern"):
+        section, name = key.split(".")
+        try:
+            re.compile(config[section][name])
+        except re.error as e:
+            raise ConfigError("%s is not a valid regular expression: %s" % (key, e))
     return config
+
+
+LIMIT_KEYS = {"path": "", "max_words": 0, "max_rules": 0, "skip_checks": []}
+
+
+def check_type(name, value, default):
+    """Raise ConfigError unless value has the type of its default."""
+    if isinstance(default, bool):
+        ok = isinstance(value, bool)
+    elif isinstance(default, int):
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif isinstance(default, float):
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    elif isinstance(default, str):
+        ok = isinstance(value, str)
+    elif isinstance(default, list):
+        ok = isinstance(value, list) and (name == "pointers.limit" or all(isinstance(v, str) for v in value))
+    else:
+        ok = True
+    if not ok:
+        raise ConfigError("%s has the wrong type: %r" % (name, value))
 
 
 # --------------------------------------------------------------------------
@@ -465,8 +551,7 @@ def strip_quoted_code(match):
     return "" if ('"' in span or "\u201c" in span) else span
 
 
-def has_pointer(text):
-    return bool(re.search(r"[\w-]\.md\b", text) or "](#" in text)
+MD_PATH_RE = re.compile(r"(?<![\w./-])((?:\.{0,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
 
 
 # --------------------------------------------------------------------------
@@ -535,7 +620,7 @@ class Checker:
             self.check_pointer_file(rel)
         for rel in self.scanned:
             d = self.doc(rel)
-            self.check_links(d.text, d.rel, os.path.dirname(d.path), d.rel)
+            self.check_links(d.text, d.rel, os.path.dirname(d.path), d.rel, page=d)
         self.check_hierarchy()
         if self.memory_dir:
             self.check_memory()
@@ -562,6 +647,7 @@ class Checker:
         for i, (*_rest, st) in enumerate(self.sentences):
             for w in st:
                 self.postings[w].append(i)
+        self.sent_norm = [math.sqrt(sum(self.sent_idf[w] ** 2 for w in st)) for *_rest, st in self.sentences]
 
     def candidates(self, text):
         """Canonical sentences sharing words with text: list of (coverage, cosine, shared, index).
@@ -581,8 +667,7 @@ class Checker:
                 shared[i] += 1
         out = []
         for i, c in cover.items():
-            st = self.sentences[i][3]
-            norm_s = math.sqrt(sum(self.sent_idf[w] ** 2 for w in st))
+            st, norm_s = self.sentences[i][3], self.sent_norm[i]
             dot = sum(self.sent_idf[w] ** 2 for w in unit & st)
             out.append((c / total, dot / (norm_s * norm_u) if norm_s and norm_u else 0.0, shared[i], i))
         return out
@@ -591,8 +676,9 @@ class Checker:
         rel, line, sent, _ = self.sentences[i]
         return "%s:%d (%s): %s" % (rel, line, self.section_of(rel, line), preview(sent, 110))
 
-    def restatement(self, text):
-        """Match text against the canonical sentences; return (check, detail) or None."""
+    def restatement(self, text, skip=()):
+        """Match text against the canonical sentences; return (check, detail) or
+        None. A check in skip is not reported, so the other one can be."""
         best_cos, best_rule = None, None
         for s in split_sentences(text) or [text]:
             if len(stems(s)) < self.th["rule_min_words"]:
@@ -605,10 +691,10 @@ class Checker:
                         and shared >= self.th["rule_min_shared"]
                         and (best_rule is None or (cov, cos) > best_rule[:2])):
                     best_rule = (cov, cos, i, s)
-        if best_cos and best_cos[0] >= self.th["sentence_similarity"]:
+        if "restated" not in skip and best_cos and best_cos[0] >= self.th["sentence_similarity"]:
             return "restated", "%s\n      is %d%% similar to %s" % (
                 preview(best_cos[2]), best_cos[0] * 100, self.where_sentence(best_cos[1]))
-        if best_rule:
+        if "rule" not in skip and best_rule:
             return "rule", "%s\n      restates (coverage %d%%, cosine %d%%) %s" % (
                 preview(best_rule[3]), best_rule[0] * 100, best_rule[1] * 100, self.where_sentence(best_rule[2]))
         return None
@@ -642,6 +728,7 @@ class Checker:
         for rel, line, text in paras:
             by_text[text].append("%s:%d" % (rel, line))
         for text, where in by_text.items():
+            where = [w for w in where if not self.skipped("verbatim", w.rsplit(":", 1)[0])]
             if len({w.rsplit(":", 1)[0] for w in where}) > 1:
                 self.add("verbatim", where[0], "same paragraph also in %s: %s" % (", ".join(where[1:]), preview(text)))
         # TF-IDF vectors with document frequency counted over files.
@@ -655,8 +742,10 @@ class Checker:
             tf = defaultdict(int)
             for w in stems(text):
                 tf[w] += 1
-            v = {w: c * math.log(nfiles / (1.0 + df[w])) for w, c in tf.items()}
-            v = {w: x for w, x in v.items() if x > 0}
+            # Smoothed IDF, as in scikit-learn: a word in every file still
+            # has weight 1, so two files that share a paraphrase can match
+            # however few files are scanned.
+            v = {w: c * (math.log((1.0 + nfiles) / (1.0 + df[w])) + 1.0) for w, c in tf.items()}
             norm = math.sqrt(sum(x * x for x in v.values()))
             vecs.append({w: x / norm for w, x in v.items()} if norm else {})
         postings = defaultdict(list)
@@ -671,11 +760,16 @@ class Checker:
                         dots[j] += x * y
             for j, sim in dots.items():
                 (ri, li, ti), (rj, lj, tj) = paras[i], paras[j]
-                if sim >= self.th["paragraph_similarity"] and ri != rj and ti != tj:
+                if (sim >= self.th["paragraph_similarity"] and ri != rj and ti != tj
+                        and not self.skipped("fuzzy", ri) and not self.skipped("fuzzy", rj)):
                     self.add("fuzzy", "%s:%d" % (ri, li), "%s\n      is %d%% similar to %s:%d: %s"
                              % (preview(ti), sim * 100, rj, lj, preview(tj)))
 
     # -- [restated], [rule], [size] ---------------------------------------
+    def skipped(self, check, rel):
+        """Whether [[pointers.limit]] turns check off for the file rel."""
+        return rel is not None and check in self.limits_for(rel)[2]
+
     def limits_for(self, rel):
         cfg = self.config["pointers"]
         max_words, max_rules, skip = cfg["max_words"], cfg["max_rules"], []
@@ -686,16 +780,31 @@ class Checker:
                 skip = lim.get("skip_checks", skip)
         return max_words, max_rules, skip
 
-    def is_pointed(self, sentence, local_headings):
-        """Whether a sentence points to a canonical home: a Markdown file path,
-        an in-page link, or a quoted heading of this file or a canonical doc."""
-        if has_pointer(sentence):
+    def points_to_canonical(self, text, base_dir):
+        """Whether text names an existing Markdown file in a canonical
+        directory, by link or by path, or links to a section of its own page."""
+        if "](#" in text:
+            return True
+        targets = [(t.split("#")[0], True) for t in MD_LINK_RE.findall(text)]
+        targets += [(t, False) for t in MD_PATH_RE.findall(text)]
+        for path, is_link in targets:
+            if path.endswith(".md"):
+                target = self.resolve(path, base_dir, is_link)
+                if target and self.in_canonical_dir(target):
+                    return True
+        return False
+
+    def is_pointed(self, sentence, local_headings, base_dir):
+        """Whether a sentence points to a canonical home: a canonical doc's
+        path or link, an in-page link, or a quoted heading of this file or a
+        canonical doc."""
+        if self.points_to_canonical(sentence, base_dir):
             return True
         return any(norm_heading(q) in local_headings or norm_heading(q) in self.canonical_sections
                    for q in QUOTE_RE.findall(sentence))
 
-    def unpointed(self, text, local_headings):
-        return [s for s in split_sentences(text) if not self.is_pointed(s, local_headings)]
+    def unpointed(self, text, local_headings, base_dir):
+        return [s for s in split_sentences(text) if not self.is_pointed(s, local_headings, base_dir)]
 
     def check_pointer_file(self, rel):
         d = self.doc(rel)
@@ -708,13 +817,13 @@ class Checker:
             # A block with a pointer is exempt from the restatement checks
             # (its other sentences usually continue the pointer); the
             # decision check looks at each sentence without its own pointer.
-            sentences = self.unpointed(text, local)
+            sentences = self.unpointed(text, local, os.path.dirname(d.path))
             if not sentences:
                 continue
             block_points = len(sentences) < len(split_sentences(text))
             unpointed_rules += sum(1 for s in sentences if is_rule_like(s))
-            hit = None if block_points else self.restatement(text)
-            if hit and hit[0] not in skip:
+            hit = None if block_points else self.restatement(text, skip)
+            if hit:
                 self.add(hit[0], "%s:%d" % (rel, line), hit[1])
                 continue
             decisions = [s for s in sentences if self.decision_re.search(s)]
@@ -733,9 +842,17 @@ class Checker:
             self.add("size", rel, "%d rule-like sentences without a pointer (limit %d)" % (unpointed_rules, max_rules))
 
     # -- [link] -------------------------------------------------------------
-    def resolve(self, path, base_dir):
-        """Repository-relative path for a pointer target, or None if it is outside."""
-        for cand in (os.path.join(self.root, path), os.path.join(base_dir, path)):
+    def resolve(self, path, base_dir, link=False):
+        """Repository-relative path for a pointer target, or None if it is
+        missing or outside the repository. A Markdown link resolves as GitHub
+        does: from the linking file's directory, or from the root when it
+        starts with /. A path in prose, such as docs/x.md "Heading", is read
+        from the root first, then from the file's directory."""
+        if link:
+            cands = [os.path.join(self.root, path.lstrip("/"))] if path.startswith("/") else [os.path.join(base_dir, path)]
+        else:
+            cands = [os.path.join(self.root, path), os.path.join(base_dir, path)]
+        for cand in cands:
             cand = os.path.normpath(cand)
             if os.path.isfile(cand) and cand.startswith(self.root + os.sep):
                 return os.path.relpath(cand, self.root)
@@ -744,9 +861,12 @@ class Checker:
     def in_canonical_dir(self, path):
         return any(path == p or path.startswith(p.rstrip("/") + "/") for p in self.config["canonical"]["paths"])
 
-    def check_links(self, text, rel, base_dir, where_prefix, line_offset=1):
-        """Check section pointers in text; return the number that resolved."""
+    def check_links(self, text, rel, base_dir, where_prefix, line_offset=1, page=None):
+        """Check section pointers in text; return the number that resolved.
+        page is the Doc that an in-page link (#anchor) points into."""
         ok = 0
+        if self.skipped("link", rel):
+            return 0
         lines = blank_code(text.split("\n"))
         for idx, line in enumerate(lines):
             where = "%s:%d" % (where_prefix, idx + line_offset)
@@ -759,16 +879,16 @@ class Checker:
                 if not path:
                     target_rel = rel
                 else:
-                    target_rel = self.resolve(path, base_dir)
+                    target_rel = self.resolve(path, base_dir, link=True)
                     if target_rel is None:
                         if self.in_canonical_dir(os.path.normpath(os.path.join(os.path.relpath(base_dir, self.root), path))) or self.in_canonical_dir(path):
                             self.add("link", where, "link target not found: %s" % target)
                         continue
                 if anchor:
-                    d = self.doc(target_rel) if target_rel else None
+                    d = page if not path else self.doc(target_rel)
                     if d is None or anchor.lower() not in d.anchors:
-                        self.add("link", where, "no heading for #%s in %s" % (anchor, target_rel))
-                    elif self.in_canonical_dir(target_rel):
+                        self.add("link", where, "no heading for #%s in %s" % (anchor, target_rel or "this file"))
+                    elif target_rel and self.in_canonical_dir(target_rel):
                         ok += 1
             # An inline code span holding a quoted heading is an example of
             # the pointer syntax, such as `docs/x.md "Section"`.
@@ -801,7 +921,7 @@ class Checker:
             note_type = m.group(1) if m else ""
             if note_type in mcfg["exempt_types"]:
                 continue
-            resolved = self.check_links(body, None, self.root, where, offset)
+            resolved = self.check_links(body, None, self.root, where, offset, page=Doc(path, name, body, offset))
             words = len(body.split())
             if resolved == 0:
                 self.add("memory", where, "%s note holds an instruction but points to no canonical section; "
@@ -810,29 +930,33 @@ class Checker:
             if words > mcfg["max_words"]:
                 self.add("memory", where, "%d words (limit %d) for a pointer note" % (words, mcfg["max_words"]))
             for line, _kind, text in Doc(path, name, body, offset).blocks:
-                if self.unpointed(text, set()) != split_sentences(text):
+                if self.unpointed(text, set(), self.root) != split_sentences(text):
                     continue
                 hit = self.restatement(text)
                 if hit:
                     self.add("memory", "%s:%d" % (where, line), hit[1])
 
     # -- [hierarchy] ----------------------------------------------------------
+    def has_index(self, target_dir):
+        """Whether target_dir, inside the repository, has its own README.md
+        index (not in an excluded path or behind a symlink)."""
+        rel = os.path.relpath(target_dir, self.root)
+        return (os.path.isfile(os.path.join(target_dir, "README.md"))
+                and not self.excluded(rel) and ".git" not in rel.split(os.sep)
+                and os.path.realpath(target_dir) == os.path.join(os.path.realpath(self.root), rel))
+
     def check_hierarchy(self):
-        readme_dirs = set()
-        for d, dirs, files in os.walk(self.root):
-            dirs[:] = [x for x in dirs if x != ".git" and not os.path.islink(os.path.join(d, x))
-                       and not self.excluded(os.path.relpath(os.path.join(d, x), self.root))]
-            if "README.md" in files:
-                readme_dirs.add(os.path.normpath(d))
         for rel in self.scanned:
+            if self.skipped("hierarchy", rel):
+                continue
             file_dir = os.path.normpath(os.path.join(self.root, os.path.dirname(rel)))
             for target in MD_LINK_RE.findall("\n".join(self.doc(rel).lines)):
                 if re.match(r"[a-z]+:", target) or target.startswith("#"):
                     continue
                 abs_target = os.path.normpath(os.path.join(file_dir, target.split("#")[0]))
                 target_dir = os.path.dirname(abs_target)
-                if (target_dir in readme_dirs and target_dir != file_dir
-                        and target_dir.startswith(file_dir + os.sep)
+                if (target_dir != file_dir and target_dir.startswith(file_dir + os.sep)
+                        and self.has_index(target_dir)
                         and os.path.basename(abs_target) != "README.md"):
                     self.add("hierarchy", rel, "links to %s, inside %s/, which has its own README.md index; link the index"
                              % (os.path.relpath(abs_target, self.root), os.path.relpath(target_dir, self.root)))
@@ -1018,6 +1142,76 @@ def write_tree(base, files):
             f.write(text)
 
 
+def run_edge_tests(tmp, expect):
+    """Config errors, link resolution, skip_checks, and small repositories."""
+    def config_error(text):
+        path = os.path.join(tmp, "edge.toml")
+        write_tree(tmp, {"edge.toml": text})
+        try:
+            load_config(path)
+            return False
+        except ConfigError:
+            return True
+
+    # Config: brackets inside strings, text after a value, bad types and regexes.
+    cfg = parse_toml_subset("[scan]\ngenerated_marker = '^\\[generated'\nexclude = [\"x\", \"a]b\"]\n")
+    expect(cfg["scan"] == {"generated_marker": "^\\[generated", "exclude": ["x", "a]b"]},
+           "subset reader: a [ or ] inside a string does not swallow or end a value")
+    expect(config_error("[pointers]\nmax_words = 600 700\n"), "text after a value is a config error")
+    expect(config_error("[pointers]\nmax_words =\n"), "a missing value is a config error")
+    expect(config_error("[pointers]\nmax_words = \"600\"\n"), "a value of the wrong type is a config error")
+    expect(config_error("[pointers]\ndecision_pattern = \"(unclosed\"\n"), "an invalid regular expression is a config error")
+    expect(config_error("[[pointers.limit]]\npath = \"A.md\"\nskip_checks = [\"nope\"]\n"), "an unknown check in skip_checks is a config error")
+    expect(config_error("[scan]\nexclude = [\"x\"\n"), "an unclosed array is a config error")
+
+    repo = os.path.join(tmp, "edge")
+    write_tree(repo, {
+        "README.md": "# Readme\n",
+        "docs/README.md": "# Docs\n\n## Local\n\nLocal notes for the docs folder, kept here as an index of the docs.\n",
+        "docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+        "docs/a.md": "# A\n\nSee [local notes](README.md#local) for the folder.\n",
+        ".claude/skills/links/SKILL.md": "# Links\n\n1. See [jobs](docs/jobs.md) for the rules.\n",
+        ".claude/skills/asks/SKILL.md": "# Asks\n\n1. Ask the maintainer before editing README.md.\n",
+        ".claude/skills/copy/SKILL.md": "# Copy\n\n1. Record the commit and the job IDs for every submission in the run's job table.\n",
+        "AGENTS.md": "# Agents\n\nSee [the jobs doc](docs/jobs.md#no-such-anchor).\n",
+    })
+    mem = os.path.join(tmp, "edge-memory")
+    write_tree(mem, {
+        "inpage.md": "---\ntype: feedback\n---\n\n## Where\n\nThe rule: [here](#where) and \"Job Submission\" in docs/jobs.md.\n",
+        "inpage-bad.md": "---\ntype: feedback\n---\n\nThe rule: [here](#nowhere) and \"Job Submission\" in docs/jobs.md.\n",
+    })
+    config = load_config(None)
+    config["pointers"] = dict(config["pointers"], limit=[
+        {"path": "AGENTS.md", "skip_checks": ["link"]},
+        {"path": ".claude/skills/copy/SKILL.md", "skip_checks": ["restated"]},
+    ])
+    findings = Checker(repo, config, mem).run()
+
+    def has(check, where_part, msg_part=""):
+        return any(c == check and where_part in w and msg_part in m for c, w, m in findings)
+
+    expect(not has("link", "docs/a.md"), "a relative link resolves from the linking file's folder first")
+    expect(has("link", "links/SKILL.md", "docs/jobs.md"), "a link that only resolves from the root is broken, as on GitHub")
+    expect(has("decision", "asks/SKILL.md"), "naming a non-canonical .md file is not a pointer")
+    expect(has("rule", "copy/SKILL.md"), "with restated skipped, a sentence that also matches rule is reported as rule")
+    expect(not has("link", "AGENTS.md"), "skip_checks turns off the link check for one file")
+    expect(not has("link", "inpage.md") and not has("memory", "inpage.md"), "an in-page link in a memory note resolves")
+    expect(has("link", "inpage-bad.md", "this file"), "a broken in-page link in a memory note is named")
+
+    # Fuzzy with only two scanned files.
+    small = os.path.join(tmp, "small")
+    write_tree(small, {
+        "docs/a.md": "# A\n\n" + FIXTURE_DOCS["docs/notes.md"].split("\n\n")[1] + "\n",
+        "docs/b.md": "# B\n\n" + FIXTURE_DOCS["docs/notes.md"].split("\n\n")[2],
+    })
+    # The pair scores 0.7 (it scored 0 when a word in every file had no
+    # weight), so use the fixture's lower threshold.
+    small_config = load_config(None)
+    small_config["thresholds"] = dict(small_config["thresholds"], paragraph_similarity=0.6)
+    small_findings = Checker(small, small_config, None).run()
+    expect(any(c == "fuzzy" for c, _w, _m in small_findings), "fuzzy finds a paraphrase when only two files are scanned")
+
+
 def run_self_test():
     failures = []
 
@@ -1095,6 +1289,8 @@ def run_self_test():
         clean = os.path.join(tmp, "clean")
         write_tree(clean, {k: FIXTURE_DOCS[k] for k in ("docs/jobs.md", ".claude/skills/pointer/SKILL.md")})
         expect(Checker(clean, load_config(None), None).run() == [], "clean tree has no findings")
+
+        run_edge_tests(tmp, expect)
     finally:
         shutil.rmtree(tmp)
 
@@ -1118,7 +1314,7 @@ def main(argv=None):
     config_path = args.config or os.path.join(args.root, "ssot.toml")
     try:
         config = load_config(config_path)
-    except (ConfigError, ValueError) as e:
+    except (ConfigError, ValueError, re.error) as e:
         print("ssot_check: config error: %s" % e, file=sys.stderr)
         return 2
     memory_dir = os.environ.get(MEMORY_ENV) or None
