@@ -50,6 +50,54 @@ Use `docs/` for:
 - writing guidance
 - project-specific conventions
 
+## One Source for Each Instruction
+
+Each instruction has one canonical home: a section of a doc in `docs/`. Everything else that carries instructions points to that section by file and heading. "Single Source of Truth" in `docs/writing-guide.md` gives the general principle for documentation; this section applies it to instructions for agents.
+
+- **Durable instructions go in `docs/` first.** When the maintainer gives a durable working instruction, add it to the doc section it belongs in, by pull request. `AGENTS.md` routes to that section.
+- **Everything else points.** Skills (`.claude/skills/*/SKILL.md`), agent definitions, tasks files, handoffs, subagent prompts, and an agent's own memory notes name the doc file and section, as `"Section" in docs/x.md` or `docs/x.md "Section"`, and leave the rule there. A skill gives the order of the steps and holds no rules of its own.
+- **Memory keeps what has no repository home:** facts about the people, the machine, and the state of ongoing work, plus pointers. A memory note about an instruction is one or two lines that name the doc section.
+- **The doc wins.** When a pointer, skill, or memory note disagrees with a doc, follow the doc and fix the copy.
+
+Copies drift. A skill that restates "ask before each job submission" keeps saying it after the doc changes to "agreed analyses need no confirmation", and an agent that reads the skill follows the old rule.
+
+### The Single-Source-of-Truth Check
+
+`make check-ssot` runs `scripts/ssot_check.py`, first its self-test on synthetic fixtures and then the checks on this repository. `make test` runs it. The script uses the Python standard library only. Its checks:
+
+| Check | What it flags |
+| --- | --- |
+| `verbatim` | the same paragraph in two scanned files |
+| `fuzzy` | near-duplicate paragraphs in two scanned files, by term frequency-inverse document frequency (TF-IDF) cosine similarity; reported for review only by default |
+| `restated` | a sentence or bullet of a pointer file that is nearly the same as a sentence of a canonical doc |
+| `rule` | a rule-like sentence of a pointer file, with no pointer in its paragraph or bullet, whose informative words are mostly found in one canonical sentence; the report names that sentence and its section |
+| `decision` | a sentence of a pointer file, with no pointer of its own, that says who asks, approves, or decides; these rules drift most |
+| `size` | a pointer file over its word limit with no pointer to a canonical doc, or with more unpointed rules than its limit |
+| `link` | a pointer to a section that does not exist: a Markdown link with a `#anchor`, or a quoted heading in either form above (a quoted bold lead-in, such as `**Label.**`, also counts as a section). A Markdown link resolves as on GitHub, from the linking file's folder (or from the root when it starts with `/`); a path in prose, such as `docs/x.md`, is read from the root first |
+| `memory` | with `SSOT_MEMORY_DIR` set, an instruction note in that agent memory directory that does not point to an existing canonical section, runs over its word limit, or restates a canonical sentence |
+| `hierarchy` | a link that bypasses a subdirectory's `README.md` index and points straight into that subdirectory |
+
+The checks are lexical: they find restated and drifted wording, and a contradiction phrased in new words can pass. Read each finding before changing anything.
+
+**Configuration.** `ssot.toml` at the repository root sets what the script scans and how strict it is: the canonical doc paths, the pointer files with their word and rule limits (per file with `[[pointers.limit]]`, which can also turn any check except `memory` off for the files matching its `path` with `skip_checks`; a `verbatim` or `fuzzy` pair is dropped when either file skips the check), extra and excluded paths, thresholds, the memory note types that are exempt, and `fail_on`, the checks that make the run fail. The script reads it with `tomllib` on Python 3.11 and later, and with a small built-in reader for the subset of TOML that `ssot.toml` uses on older Python. A key, value or type the script does not expect, or an invalid regular expression, stops the run with a config error and exit status 2. Files whose first line is the generated marker ("Generated Files" in `docs/repository-layout.md`) are skipped. A sentence counts as pointing to a canonical home only when it names an existing doc under the canonical paths (by link or path), links to a section of its own file, or quotes a canonical heading; naming another file, such as `README.md`, does not count.
+
+**Fixing a finding.** Move the rule into its canonical section if it is not there yet, then replace the copy with a pointer to that section. For a `link` finding, correct the file name or heading. A finding that is a false positive is fixed in `ssot.toml` (a threshold, an exclusion, or `skip_checks` for one file), with a comment that says why.
+
+**Agent memory.** Some agents keep memory notes outside the repository. Set `SSOT_MEMORY_DIR` to that directory to check them, for example `SSOT_MEMORY_DIR=<path> make check-ssot`; the check is skipped when it is unset. Each note is a Markdown file with frontmatter that gives its type, at the top level or under `metadata`:
+
+```markdown
+---
+name: submit-agreed-analyses
+description: Pointer to the rule on submitting agreed analyses
+metadata:
+  type: feedback
+---
+
+Pointer only. Canonical rule: docs/jobs.md, "Job Submission".
+```
+
+Notes of type `user`, `project`, or `reference` hold facts and are exempt. A `feedback` note, or a note without a type, holds an instruction: it must point to an existing canonical section and stay within the word limit (80 words by default). Index files such as `MEMORY.md` are skipped.
+
 ## Prefer Concrete Commands
 
 Prefer explicit commands such as `make test`, `make build`, or `make lint` over vague instructions such as "run the tests."
@@ -88,6 +136,7 @@ Before changing agent instructions, check:
 - The rule is specific enough to act on.
 - The rule does not conflict with another file.
 - Detailed procedures live in `docs/`.
+- Skills, memory notes, and handoffs point to the doc section and do not restate it ("One Source for Each Instruction"), and `make check-ssot` passes.
 - Commands are exposed through `Makefile` when practical.
 - Privacy, testing, and validation expectations remain clear.
 - Ambiguous instructions have been replaced with explicit actions, questions, or doc references.

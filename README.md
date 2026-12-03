@@ -106,6 +106,7 @@ Update this list to match the project. Keep the top-level documentation stable a
 - `TEMPLATE_SOURCE.md`: record of the template version used to initialize or refresh the project
 - `.env.local.example`: documented machine-specific configuration variables
 - `ruff.toml`: ruff rules used by `make lint`
+- `ssot.toml`: settings for `make check-ssot`, the single-source-of-truth check
 - `.gitignore`: local config, dependencies, and generated artifacts
 
 ## Common Tasks
