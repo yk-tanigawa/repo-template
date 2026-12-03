@@ -119,7 +119,13 @@ resolve_base() {
 # 0 when every commit on $1 that is not in $base has an identical change in $base.
 in_main() {
     git merge-base --is-ancestor "$1" "$base" && return 0
-    ! git cherry "$base" "$1" | grep -q '^+'
+    # Capture the output, then search it. In `git cherry | grep -q`, grep exits
+    # at the first match, git can die of SIGPIPE while it still has output, and
+    # under pipefail the `!` would read that as "no unmerged commits". A git
+    # cherry that fails (a bad ref) counts as not merged.
+    local cherry
+    cherry="$(git cherry "$base" "$1")" || return 1
+    ! grep -q '^+' <<<"$cherry"
 }
 
 contains_line() { grep -qxF -- "$2" <<<"$1"; }
@@ -1266,6 +1272,73 @@ EOF
     if [ -f "$tmp/wt-fail-new/appeared.txt" ]; then echo "  ok    wt-fail-new kept"; else echo "  FAIL  wt-fail-new should be kept"; fails=$((fails + 1)); fi
     if [ -e "$tmp/work/.claude/worktrees/lo-short" ]; then echo "  FAIL  lo-short should be removed"; fails=$((fails + 1)); else echo "  ok    lo-short removed"; fi
     if [ -f "$tmp/work/.claude/worktrees/lo-new/notes.txt" ]; then echo "  ok    lo-new survives every --execute"; else echo "  FAIL  lo-new should be kept"; fails=$((fails + 1)); fi
+
+    # A branch with far more unmerged commits than two pipe buffers (64 KiB
+    # each) hold in `git cherry` output, built with git fast-import. A
+    # `git cherry | grep -q` under pipefail failed on it every time and read
+    # that as "merged".
+    (
+        set -e
+        cd "$tmp/work"
+        {
+            echo 'commit refs/heads/many-unmerged'
+            echo 'committer test <test@example.invalid> 1700000000 +0000'
+            echo 'data 3'; echo 'm0'
+            echo "from $(git rev-parse main)"
+            n=0
+            while [ "$n" -lt 6000 ]; do
+                n=$((n + 1))
+                if [ "$n" -gt 1 ]; then
+                    echo 'commit refs/heads/many-unmerged'
+                    echo "committer test <test@example.invalid> $((1700000000 + n)) +0000"
+                    echo 'data 3'; echo "m$((n % 10))"
+                fi
+                echo 'M 100644 inline many.txt'
+                echo "data $((${#n} + 1))"; echo "$n"
+            done
+        } | git fast-import --quiet
+    ) || { echo "FAIL: could not build the many-commits fixture"; return 1; }
+    # A stub git whose `git cherry` fails, as it does on a bad ref.
+    mkdir -p "$tmp/bin-cherry"
+    {
+        printf '#!/bin/sh\nreal='\''%s'\''\n' "$(command -v git)"
+        cat <<'EOF'
+if [ "$1" = cherry ]; then echo "fatal: stub: git cherry failed" >&2; exit 128; fi
+exec "$real" "$@"
+EOF
+    } > "$tmp/bin-cherry/git"
+    chmod +x "$tmp/bin-cherry/git"
+
+    echo "unmerged branch with many commits (git cherry output beyond a pipe buffer):"
+    out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "many-unmerged is kept" '^  KEEP    many-unmerged  '
+    if grep -qE 'DELETE  many-unmerged' <<<"$out"; then
+        echo "  FAIL  many-unmerged listed for DELETE"; fails=$((fails + 1))
+    else
+        echo "  ok    many-unmerged not listed for DELETE"
+    fi
+    out="$(bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect_ref present many-unmerged
+
+    # A fresh branch with one commit main lacks, for the stub run: an earlier
+    # --execute may have deleted the others if the fix were missing.
+    (
+        set -e
+        cd "$tmp/work"
+        blob="$(echo x | git hash-object -w --stdin)"
+        tree="$(printf '100644 blob %s\tbad.txt\n' "$blob" | git mktree)"
+        git branch -f bad-cherry "$(git commit-tree -p main -m bad-cherry "$tree")"
+    ) || { echo "FAIL: could not build the bad-cherry fixture"; return 1; }
+
+    echo "git cherry fails (stub git):"
+    out="$(PATH="$tmp/bin-cherry:$PATH" bash "$script" --no-gh "$tmp/work" 2>&1)" || true
+    if grep -qE 'DELETE  bad-cherry' <<<"$out"; then
+        echo "  FAIL  a branch was listed for DELETE although git cherry failed"; fails=$((fails + 1))
+    else
+        echo "  ok    no branch listed for DELETE when git cherry fails"
+    fi
+    out="$(PATH="$tmp/bin-cherry:$PATH" bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect_ref present bad-cherry
 
     # A repository whose default branch is master, with no origin/main. Its
     # main checkout is on a detached HEAD, so master is kept only because it is
