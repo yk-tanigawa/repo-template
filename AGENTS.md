@@ -23,7 +23,7 @@ When resuming work in this repository:
 
 4. Read `docs/local-development.md`.
 5. Inspect `Makefile` to learn the available targets and whether they depend on local configuration.
-6. Inspect `.env.local.example` for expected variables, and `.env.local` if it exists. Do not print secrets or copy private values into tracked files.
+6. Inspect `.env.local.example` for expected variables, and `.env.local` if it exists. Do not print secrets or copy private values into tracked files ("Environment Files" in `docs/local-development.md`).
 7. In a new git worktree (such as `.claude/worktrees/<name>`), run `make worktree-setup` to copy `.env.local` from the main worktree and create the `_data/` and `_repos/` links. See "Working in a Git Worktree" in `docs/local-development.md`.
 8. If the task depends on local configuration and required values are unset, ask for missing machine-specific values before assuming paths, environment names, credentials, or data roots.
 
@@ -61,7 +61,7 @@ When resuming work in this repository:
 - `docs/testing-guide.md`: test-driven development principles, test scenarios, `make test`, and minimum build checks.
 - `docs/privacy-guide.md`: individual-level data protection, data minimization, and personal-information handling.
 - `docs/automation-guide.md`: repeated work, scripts, `make` targets, pipelines, and consistency improvements.
-- `docs/agent-instructions.md`: maintaining clear, specific, non-conflicting `AGENTS.md`, `CLAUDE.md`, and nested instruction files.
+- `docs/agent-instructions.md`: maintaining clear, specific, non-conflicting `AGENTS.md`, `CLAUDE.md`, and nested instruction files, one canonical home for each instruction, and the `make check-ssot` check.
 - `docs/manager-agent.md`: the main agent as a manager of background subagents: delegating substantial editing, staffing each task by the capabilities it needs, subagent prompts, deliverables and checks, review in proportion to risk, outward-facing actions, and pausing and resuming with tasks files and handoffs under `.claude/handoffs/`.
 - `docs/template-adoption.md`: recording the source template version and catching up with upstream template changes.
 - `docs/local-development.md`: `Makefile` targets, environment setup, preview commands, build commands, and validation checklist.

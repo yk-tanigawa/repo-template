@@ -1,0 +1,34 @@
+# Configuration for scripts/ssot_check.py (make check-ssot). The script is the
+# same in every repository that adopts it; this file holds what differs. See
+# "One Source for Each Instruction" in docs/agent-instructions.md.
+
+[canonical]
+# Markdown files under these paths hold the rules.
+paths = ["docs"]
+
+[pointers]
+# Entry files, skills and agent definitions: they route to canonical sections.
+paths = ["AGENTS.md", "CLAUDE.md", ".claude/skills", ".claude/agents"]
+# A pointer file over this many words must point to a canonical doc.
+max_words = 600
+# Rule-like sentences without a pointer allowed per file (-1: no limit).
+max_rules = -1
+
+# AGENTS.md routes to docs and also keeps a short list of top-level rules
+# ("Keep Instructions Small" in docs/agent-instructions.md), so the
+# paraphrase and decision checks are off there; near-verbatim copies are
+# still reported.
+[[pointers.limit]]
+path = "AGENTS.md"
+max_words = 3000
+skip_checks = ["rule", "decision"]
+
+[scan]
+# Further Markdown to check for duplicate paragraphs and broken pointers.
+extra_paths = []
+# Paths to skip, such as exploratory code, logs or vendored files.
+exclude = []
+
+[report]
+# Checks that make the run fail. fuzzy is reported for review only.
+fail_on = ["verbatim", "restated", "rule", "decision", "size", "link", "memory", "hierarchy"]

@@ -9,7 +9,7 @@ Canonical doc: `docs/local-development.md` ("Git Housekeeping"). Read it before 
 
 ## What you decide
 
-These stay with the person; ask, do not choose:
+These stay with the person ("Git Housekeeping" in `docs/local-development.md`); ask, do not choose:
 
 - whether to run `--execute` after reading the dry run;
 - whether any unmerged branch can be dropped with `--include-unmerged`;

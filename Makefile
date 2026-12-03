@@ -13,9 +13,11 @@ WORKTREE_SETUP ?= scripts/worktree_setup.sh
 LINT_SKIP ?=
 LINT_SHELLCHECK ?= shellcheck
 LINT_RUFF ?= ruff
+SSOT_CHECK ?= scripts/ssot_check.py
+SSOT_CHECK_ARGS ?=
 
 .PHONY: help setup setup-data setup-related-repos install dev build test lint format clean git-cleanup check-git-cleanup
-.PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup
+.PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup check-ssot
 
 help:
 	@echo "Available commands:"
@@ -38,6 +40,8 @@ help:
 	@echo "  make check-post-image-assets - Self-test scripts/post_image_assets.sh"
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
+	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
+	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
 
 setup: setup-data setup-related-repos
 	@echo "Add project-specific setup checks"
@@ -138,7 +142,7 @@ dev:
 build:
 	@echo "Replace with project-specific build or render command"
 
-test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup
+test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-ssot
 	@echo "Replace with project-specific test command"
 
 lint:
@@ -178,3 +182,10 @@ post-image-assets:
 
 check-post-image-assets:
 	@bash "$(POST_IMAGE_ASSETS)" --self-test
+
+# Single-source-of-truth check for instructions: duplicated or restated rules,
+# pointers to missing sections, and (with SSOT_MEMORY_DIR set) agent memory
+# notes. See "One Source for Each Instruction" in docs/agent-instructions.md.
+check-ssot:
+	@python3 "$(SSOT_CHECK)" --test
+	@python3 "$(SSOT_CHECK)" $(SSOT_CHECK_ARGS)

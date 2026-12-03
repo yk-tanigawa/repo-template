@@ -52,10 +52,14 @@ If the template is available in a local git clone, keep its path in `PROJECT_TEM
 ```bash
 git -C "$PROJECT_TEMPLATE_REPO" rev-parse HEAD
 git -C "$PROJECT_TEMPLATE_REPO" log --oneline [old-template-id]..[new-template-id]
-git -C "$PROJECT_TEMPLATE_REPO" diff [old-template-id]..[new-template-id] -- README.md AGENTS.md docs agent-feedback/README.md Makefile scripts ruff.toml .env.local.example .gitignore TEMPLATE_SOURCE.md _repos/README.md
+git -C "$PROJECT_TEMPLATE_REPO" diff [old-template-id]..[new-template-id] -- README.md AGENTS.md docs agent-feedback/README.md Makefile scripts ruff.toml ssot.toml .env.local.example .gitignore TEMPLATE_SOURCE.md _repos/README.md
 ```
 
 Apply relevant changes to the downstream project with normal review.
+
+### Shared Scripts and Local Configuration
+
+Some template scripts are meant to be byte-identical in every adopting project, such as `scripts/ssot_check.py`. Copy them unchanged and keep each project's behavior in its configuration file, such as `ssot.toml`: which paths to scan, limits, thresholds, and which checks fail the run. Catching up is then a plain copy of the script plus a review of any new configuration keys, and a local fix that belongs in the script goes back to the template first. Record the configuration choices under "Local Adaptations" in `TEMPLATE_SOURCE.md`.
 
 ## Renamed and Removed Files
 
@@ -92,7 +96,7 @@ Pay special attention to changes in:
 - `README.md`
 - `docs/`
 - `Makefile`
-- `scripts/` and `ruff.toml`
+- `scripts/`, `ruff.toml`, and `ssot.toml`
 - `.env.local.example`
 - `.gitignore`
 - `TEMPLATE_SOURCE.md`
