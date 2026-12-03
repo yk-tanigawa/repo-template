@@ -16,10 +16,13 @@ shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 # comments, and NAME=value settings whose names .env.local.example lists, with
 # values in the allowed character set. Anything else stops every target, dry
 # runs included. See "Environment Files" in docs/local-development.md.
+# Only stdout is the verdict: a warning bash prints to stderr shows on the
+# terminal and does not decide it. BASH_ENV and SHELLOPTS are dropped so the
+# caller's shell setup cannot change the check or trace values in it.
 override ENV_LOCAL_GUARD_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
 override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
-override ENV_LOCAL_GUARD_OUT := $(shell /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example) 2>&1)
+override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
 ifeq (,$(ENV_LOCAL_GUARD_OUT))
 $(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
 endif
@@ -205,12 +208,21 @@ POST_IMAGE_ASSETS_ARGS ?=
 IMAGE_REF ?=
 IMAGES ?=
 
+# IMAGES usually holds $(PROJECT_EXTERNAL_DATA_ROOT), a path from .env.local
+# that may contain spaces, quotes or backticks. The root is swapped for a token
+# while make splits IMAGES into files, then put back, and each file is quoted
+# with shq.
+IMAGES_ROOT_TOKEN = @@PROJECT_EXTERNAL_DATA_ROOT@@
+IMAGES_WORDS = $(if $(PROJECT_EXTERNAL_DATA_ROOT),$(subst $(PROJECT_EXTERNAL_DATA_ROOT),$(IMAGES_ROOT_TOKEN),$(IMAGES)),$(IMAGES))
+unexport IMAGES_ROOT_TOKEN IMAGES_WORDS
+
 post-image-assets:
-	@if [ -z "$(IMAGE_REF)" ] || [ -z "$(IMAGES)" ]; then \
-		echo "Usage: make post-image-assets IMAGE_REF=<name> IMAGES='<file> [<file> ...]' [POST_IMAGE_ASSETS_ARGS=--dry-run]"; \
-		exit 2; \
-	fi
-	@bash "$(POST_IMAGE_ASSETS)" $(POST_IMAGE_ASSETS_ARGS) "$(IMAGE_REF)" $(IMAGES)
+ifeq (,$(and $(strip $(IMAGE_REF)),$(strip $(IMAGES))))
+	@echo "Usage: make post-image-assets IMAGE_REF=<name> IMAGES='<file> [<file> ...]' [POST_IMAGE_ASSETS_ARGS=--dry-run]"
+	@exit 2
+else
+	@bash "$(POST_IMAGE_ASSETS)" $(POST_IMAGE_ASSETS_ARGS) $(call shq,$(IMAGE_REF)) $(foreach f,$(IMAGES_WORDS),$(call shq,$(subst $(IMAGES_ROOT_TOKEN),$(PROJECT_EXTERNAL_DATA_ROOT),$(f))))
+endif
 
 check-post-image-assets:
 	@bash "$(POST_IMAGE_ASSETS)" --self-test

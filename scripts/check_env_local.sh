@@ -139,7 +139,9 @@ self_test() {
     local script root tmp out rc fails=0 hostile
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
+        echo "RESULT: FAIL - could not create a temporary directory."; return 1
+    }
     trap 'rm -rf "$tmp"' RETURN
     export GIT_CONFIG_NOSYSTEM=1
 
@@ -256,6 +258,8 @@ make_tests() {
     mkdir -p "$mk/scripts"
     cp "$root/Makefile" "$root/.env.local.example" "$mk/"
     cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$mk/scripts/"
+    # Stands in for post_image_assets.sh: prints each argument in brackets.
+    printf '#!/bin/sh\nfor a; do printf "[%%s]\\n" "$a"; done\n' > "$mk/scripts/echo_args.sh"
 
     # A clean environment, so the outer make's variables do not leak in.
     mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="${TMPDIR:-/tmp}" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
@@ -310,7 +314,9 @@ make_tests() {
     printf '#!/bin/sh\n[ "$1" = --version ] && echo "version: 0.0.0-stand-in"\nexit 0\n' > "$dir/shellcheck"
     chmod +x "$dir/shellcheck"
     printf 'LINT_SKIP=ruff\nLINT_SHELLCHECK=%s/shellcheck\n' "$dir" > "$mk/.env.local"
-    if (cd "$mk" && git init -q . && git add Makefile scripts) >/dev/null 2>&1; then
+    # A clean environment here too: a git hook exports GIT_DIR and
+    # GIT_INDEX_FILE, and git add would then write to the caller's repository.
+    if (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 sh -c 'git init -q . && git add Makefile scripts') >/dev/null 2>&1; then
         out="$(mk lint)"; rc=$?
         if [ "$rc" = 0 ] && grep -q 'Running shellcheck 0.0.0-stand-in' <<<"$out"; then ok "make lint runs LINT_SHELLCHECK from a hostile path"
         else fail "make lint runs LINT_SHELLCHECK from a hostile path"; echo "        got (exit $rc): $out"; fi
@@ -318,6 +324,25 @@ make_tests() {
     else
         fail "could not make a git repository for the make lint check"
     fi
+
+    # IMAGES built from a hostile root, as docs/issue-comments.md shows: the
+    # file is quoted as one word, so nothing runs and the script gets the path.
+    printf 'PROJECT_EXTERNAL_DATA_ROOT=%s\n' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
+    out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" 'IMAGES=$(PROJECT_EXTERNAL_DATA_ROOT)/a.png b.png')"; rc=$?
+    if [ "$rc" = 0 ] && [ "$out" = "$(printf '[r'"'"'1]\n[%s/a.png]\n[b.png]' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'")" ]; then ok "make post-image-assets passes each IMAGES file as one quoted word"
+    else fail "make post-image-assets passes each IMAGES file as one quoted word"; echo "        got (exit $rc): $out"; fi
+    no_marker "make post-image-assets"
+    out="$(mk post-image-assets IMAGE_REF=r1)"; rc=$?
+    if [ "$rc" != 0 ] && grep -q '^Usage: make post-image-assets' <<<"$out"; then ok "make post-image-assets without IMAGES prints usage"
+    else fail "make post-image-assets without IMAGES prints usage"; echo "        got (exit $rc): $out"; fi
+
+    # A warning on stderr, as from BASH_ENV or an unknown locale, does not
+    # count as the verdict.
+    printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
+    printf 'echo warning >&2\n' > "$tmp/bash_env"
+    out="$(cd "$mk" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 make help 2>&1)"; rc=$?
+    if [ "$rc" = 0 ]; then ok "a warning on stderr does not stop make help"
+    else fail "a warning on stderr does not stop make help"; echo "        got (exit $rc): $out"; fi
 
     rm -f "$mk/.env.local" && mkdir "$mk/.env.local"
     out="$(mk help)"; rc=$?
