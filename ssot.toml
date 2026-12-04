@@ -29,6 +29,13 @@ extra_paths = []
 # Paths to skip, such as exploratory code, logs or vendored files.
 exclude = []
 
+[links]
+# Related-repository clones (docs/related-repositories.md). A broken
+# pointer into them is reported as external_link, for review only, because
+# the local clone may be out of date.
+external_paths = ["_repos/"]
+
 [report]
-# Checks that make the run fail. fuzzy is reported for review only.
+# Checks that make the run fail. fuzzy and external_link are reported for
+# review only.
 fail_on = ["verbatim", "restated", "rule", "decision", "size", "link", "memory", "hierarchy"]
