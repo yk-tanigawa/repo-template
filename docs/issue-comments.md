@@ -46,11 +46,11 @@ in_review: waiting on @owner to approve the new build step.
 
 The issue body holds the current plan. When the plan changes, edit the body and add a comment that says what changed in it. Comments record progress and decisions over time.
 
-A change request for code in an open pull request goes on that pull request, as a comment that names the commits where the change landed. The spec or tracking issue gets plan-level decisions and status.
+A change request for code in an open pull request goes on that pull request as a comment, and the reply names the commits where the change landed. The spec or tracking issue gets plan-level decisions and status.
 
 ## Design Issues and Decisions
 
-A new feature starts as a design issue. Its body gives the problem, the design, the tests, and the numbered calls the maintainer has to make, each with a recommendation. When the design widens what an agent may read or post, the body says so up front. Building starts only after the maintainer approves the design on the issue, with one pull request per issue.
+A new feature that needs the maintainer's design calls starts as a design issue. Its body gives the problem, the design, the tests, and the numbered calls the maintainer has to make, each with a recommendation. When the design widens what an agent may read or post, the body says so up front. Building starts only after the maintainer approves the design on the issue, with one issue per plan step.
 
 Any other plan that needs the maintainer's calls is also posted as an issue, and the answers are recorded as a comment on it. Decisions made in a chat are not discoverable later; decisions on the issue are.
 
@@ -58,7 +58,7 @@ Any other plan that needs the maintainer's calls is also posted as an issue, and
 
 After a pull request merges, update each issue it resolves or works toward, so the issue shows the outcome without anyone opening the pull request.
 
-1. **Confirm the merge and test the default branch.** Fetch, and confirm that every commit of the pull request is on the default branch, for example with `git merge-base --is-ancestor <sha> origin/main` for each commit. A squash or rebase merge makes new commits, so for those, compare the changes instead. Then run `make test` on an up-to-date checkout of the default branch. If it fails, the status is not `done`, and the comment says what failed.
+1. **Confirm the merge and test the default branch.** Fetch, and confirm that every commit of the pull request is on the default branch, for example with `git merge-base --is-ancestor <sha> origin/HEAD` for each commit (`origin/HEAD` points to the remote's default branch). A squash or rebase merge makes new commits, so for those, compare the changes instead. Then run `make test SSOT_MEMORY_DIR=` on an up-to-date checkout of the default branch, so that your own memory notes do not decide the result (see "Agent memory" in `docs/agent-instructions.md`). If it fails, the status is not `done`, and the comment says what failed.
 2. **Check the issue's state**, for example with `gh issue view <N> --json state`. A closing keyword such as `Closes #N` in the pull request description closes the issue when the pull request merges into the default branch, so the issue may already be closed.
 3. **Comment.** Post a short comment that names the merged pull request and what it did, with a status line as in "Comment Format". Use `done` only when the pull request fully resolves the issue.
 4. **Edit the body.** Where the issue body carries a status, checklist, or plan that the merge made out of date, edit it (see "Issue Body and Comments").
@@ -115,7 +115,7 @@ In a public repository, follow "References Involving a Private Repository" in `d
 An issue or pull request in another repository, such as a bug report to an upstream project, is written for that project's readers:
 
 - Leave out internal details: internal module names, cluster or file-system paths, job IDs, and host names.
-- Open with thanks, and say briefly who is reporting.
+- Open with thanks, and say briefly who is reporting, without naming private projects or internal work.
 - Put version details in a footer.
 - Draft it separately from any internal issue about the same problem.
 

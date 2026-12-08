@@ -73,7 +73,7 @@ make worktree-setup
 - When the main worktree has no `.env.local` either, it says so and `make setup` skips the links; set up the main worktree first (see "Environment Files" above).
 - The copy is a snapshot. After changing the main worktree's `.env.local`, delete the worktree's copy and run `make worktree-setup` again. Keep `.env.local` values as absolute paths so the copy works from any checkout.
 
-Name the worktree's branch `<github-user>/<topic>`, such as `octocat/lint-target`, so collaborators can see whose branch it is. When a tool creates the branch under another name, rename it with `git branch -m <github-user>/<topic>` before the first push.
+Name the worktree's branch `<github-user>/<topic>`, such as `octocat/lint-target`, so collaborators can see whose branch it is. Where a tool creates the branch, give it that name if the tool allows it.
 
 `make setup` prints a hint to run `make worktree-setup` when it runs in a linked worktree without `.env.local`. Agents working in a worktree run `make worktree-setup` before any target that needs local configuration. Projects that add a validation target depending on `.env.local`, such as `make check`, can print the same hint with `scripts/worktree_setup.sh --hint`.
 

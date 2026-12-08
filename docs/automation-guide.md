@@ -67,7 +67,7 @@ Good automation should be:
 
 If a task is computationally expensive, document how to run a small smoke test and how to run the full workflow.
 
-Do not hard-code a software or data release, such as a tool release `v116`, in a script or in a file or target name. Default to the newest installed release, offer an option to override it, and record the release used in the log and in the output's header. Pin a release only where a test fixture records that release's output, and say why in a comment in the script.
+Do not hard-code a software or data release, such as a tool release `v116`, in a script or in a file or target name. Default to the newest installed release, offer an option to override it, and record the release used in the log and, where the output format has one, in the output's header. Pin a release only where a test fixture records that release's output, and say why in a comment in the script.
 
 ## Agent Behavior
 

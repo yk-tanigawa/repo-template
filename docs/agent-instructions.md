@@ -86,7 +86,7 @@ The checks are lexical: they find restated and drifted wording, and a contradict
 
 **Fixing a finding.** Move the rule into its canonical section if it is not there yet, then replace the copy with a pointer to that section. For a `link` finding, correct the file name or heading. A finding that is a false positive is fixed in `ssot.toml` (a threshold, an exclusion, or `skip_checks` for one file), with a comment that says why.
 
-**Agent memory.** Some agents keep memory notes outside the repository. Set `SSOT_MEMORY_DIR` to that directory to check them: once in `.env.local`, which `Makefile` exports to its recipes, so that every `make test` checks them, or for one run as `SSOT_MEMORY_DIR=<path> make check-ssot`. The check is skipped when it is unset. Each note is a Markdown file with frontmatter that gives its type, at the top level or under `metadata`:
+**Agent memory.** Some agents keep memory notes outside the repository. Set `SSOT_MEMORY_DIR` to that directory to check them: once in `.env.local`, which `Makefile` exports to its recipes, so that every `make test` checks them, or for one run as `SSOT_MEMORY_DIR=<path> make check-ssot`. The check is skipped when it is unset or empty. Memory findings are about your own notes, not the repository, so a check whose result others rely on, such as `make test` after a merge or in a handoff, runs as `make test SSOT_MEMORY_DIR=`; a value on the `make` command line overrides the one in `.env.local`. Each note is a Markdown file with frontmatter that gives its type, at the top level or under `metadata`:
 
 ```markdown
 ---

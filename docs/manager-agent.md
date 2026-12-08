@@ -23,7 +23,7 @@ Delegate when a request needs substantial file editing, such as:
 
 Keep with the manager: quick lookups, reading a file to answer a question, a one-line edit the person is watching, and every decision that belongs to the person.
 
-Start an issue only when its blockers have cleared: each issue it is marked as blocked by has merged, and any pilot it depends on, such as one under review, has been approved. When the person asks to start a blocked issue, name the blocker and the rework it risks if the blocker changes, and wait for the answer before starting a subagent.
+Start an issue only when its blockers have cleared: each issue it is marked as blocked by has closed or its pull request has merged, and any pilot it depends on, such as one under review, has been approved. When the person asks to start a blocked issue, name the blocker and the rework it risks if the blocker changes, and wait for the answer before starting a subagent.
 
 ### Staffing: Match the Agent to the Task
 
@@ -149,7 +149,7 @@ To change a running subagent's task, send it a message when the tool supports th
 Run at most two or three background agents at a time, because every added agent means more merge conflicts between branches and reaches usage limits sooner. Start the next task when a slot frees.
 
 - Give each agent its own scratch directory, as well as its own branch (see "One Editor per File").
-- No agent deletes files it did not create.
+- No agent deletes files it did not create, unless its task names them.
 - An agent that watches an issue or pull request for replies keeps a persistent record of the comment IDs it has handled, such as a file in its scratch directory. Re-arming the watch, after a restart or a timeout, then cannot drop a comment.
 
 ## Pausing and Resuming
