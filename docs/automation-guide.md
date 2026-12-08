@@ -67,9 +67,13 @@ Good automation should be:
 
 If a task is computationally expensive, document how to run a small smoke test and how to run the full workflow.
 
+Do not hard-code a software or data release, such as a tool release `v116`, in a script or in a file or target name. Default to the newest installed release, offer an option to override it, and record the release used in the log and in the output's header. Pin a release only where a test fixture records that release's output, and say why in a comment in the script.
+
 ## Agent Behavior
 
 When agents see repeated manual steps, they should suggest automation before repeating the same work many times.
+
+When a defect turns up in a pattern the repository repeats, such as a helper copied into a doc's recipe and into several scripts, fix every copy, the doc included, in one change. Fixing one defect everywhere it occurs is one coherent change, in line with the rule in `AGENTS.md` to prefer small, coherent edits: keep the change to that defect and leave unrelated cleanups for another change. In the handoff, say when the fix changes behavior that has already shipped, and offer to split that part into its own change.
 
 For repeated writing or review work, agents should suggest templates, rubrics, or checklists before improvising a new evaluation each time.
 
