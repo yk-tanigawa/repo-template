@@ -133,14 +133,23 @@ contains_line() { grep -qxF -- "$2" <<<"$1"; }
 # ---- in-use checks ----
 # Every check fails safe: when it cannot decide, the worktree is kept.
 #
-# Batch jobs: sched is slurm, sge or none. job_ids lists the user's running and
-# pending jobs; job_cache/<id> holds the text searched for a worktree path, and
-# job_cache/<id>.dirs the paths the job runs from, resolved once (see
-# cache_job_dirs). The cache lasts one run, so each id is read once.
+# Batch jobs: sched is slurm, sge or none. job_ids lists the cache entries of
+# the user's running and pending jobs, one per job, with every task of a Slurm
+# array job in one entry; job_cache/<entry> holds the text searched for a
+# worktree path, and job_cache/<entry>.dirs the paths the job runs from,
+# resolved once (see cache_job_dirs). job_labels maps each entry to how a KEEP
+# line names it ("job 4242", or "array job 5000, 200 task(s)"), and job_tasks
+# counts the jobs listed. The cache lasts one run, so each job is read once,
+# and a job list identical to the previous one is not read again.
 sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why=""
+job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0 job_list_prev="" job_list_ok=0
 recent_minutes=60
 # Processes: proc_state is ok, none (no /proc, as on macOS) or failed.
 proc_root="${GIT_CLEANUP_PROC_ROOT:-/proc}" proc_state="" proc_fail_why=""
+
+# With GIT_CLEANUP_DEBUG set, print $1 on standard error (the self-test counts
+# these lines).
+debug() { if [ -n "${GIT_CLEANUP_DEBUG:-}" ]; then echo "debug: $1" >&2; fi; }
 
 detect_scheduler() {
     sched="${GIT_CLEANUP_SCHEDULER:-auto}"
@@ -168,33 +177,79 @@ cat_small() {
     fi
 }
 
-# Read the job list again, and the details of any id not seen before. On a
-# failed or unexpected answer, set job_query_failed (with job_fail_why) so that
-# no worktree is deleted blind.
+# Mark the job list as unreadable, with the reason $1, so that no worktree is
+# deleted blind.
+jobs_failed() { job_query_failed=1 job_fail_why="$1" job_list_ok=0; }
+
+# Read the job list again, and the details of any job not seen before. When
+# the list is the same as last time, nothing else is read. On a failed or
+# unexpected answer, set job_query_failed (with job_fail_why).
 refresh_jobs() {
-    local id ids f wd cmd bad line wdir err="$job_cache/sched.err"
-    job_query_failed=0 job_fail_why="" job_ids=""
+    local id ids f wd cmd bad line wdir n a arr key name k prev groups err="$job_cache/sched.err"
+    job_query_failed=0 job_fail_why=""
     case "$sched" in
         slurm)
             # One call for every job: %A the job id (an array task's own id),
-            # %Z the working directory, %o the command (the batch script's
-            # path). `scontrol show job` takes seconds per job on a busy
-            # cluster, so it is not asked for each.
-            if ! ids="$(squeue -u "$sched_user" -h -o $'%A\t%Z\t%o' 2>"$err")"; then
-                job_query_failed=1 job_fail_why="squeue failed: $(head -n 1 "$err")"; return 0
+            # %F the array job's id (the job id for a job that is not an
+            # array), %Z the working directory, %o the command (the batch
+            # script's path). `scontrol show job` takes seconds per job on a
+            # busy cluster, so it is not asked for each.
+            if ! ids="$(squeue -u "$sched_user" -h -o $'%A\t%F\t%Z\t%o' 2>"$err")"; then
+                jobs_failed "squeue failed: $(head -n 1 "$err")"; return 0
             fi
-            bad="$(grep -vE $'^[0-9]+\t' <<<"$ids" | grep -v '^$' || true)"
+            bad="$(grep -vE $'^[0-9]+\t[0-9]+\t' <<<"$ids" | grep -v '^$' || true)"
             if [ -n "$bad" ]; then
-                job_query_failed=1 job_fail_why="squeue printed a line that is not a job: $(head -n 1 <<<"$bad")"; return 0
+                jobs_failed "squeue printed a line that is not a job: $(head -n 1 <<<"$bad")"; return 0
             fi
+            if [ "$job_list_ok" = 1 ] && [ "$ids" = "$job_list_prev" ]; then
+                debug "job list unchanged since the last check; nothing read again"; return 0
+            fi
+            job_list_ok=0 job_ids="" job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0
+            # One line per job: the tasks of an array job that share a
+            # working directory and command are one job, with every
+            # task's text the same. Each line is "<tasks>\t<first task's
+            # id>\t<array job id>\t<WorkDir>\t<command>", in the order squeue
+            # listed them.
+            groups="$(LC_ALL=C awk '
+                $0 != "" {
+                    a = $0; sub(/\t.*/, "", a)
+                    k = $0; sub(/^[^\t]*\t/, "", k)
+                    if (!(k in n)) { order[++m] = k; first[k] = a }
+                    n[k]++
+                }
+                END { for (i = 1; i <= m; i++) print n[order[i]] "\t" first[order[i]] "\t" order[i] }
+            ' <<<"$ids")" || { jobs_failed "could not group the squeue lines"; return 0; }
             while IFS= read -r line; do
                 [ -n "$line" ] || continue
+                n="${line%%$'\t'*}" line="${line#*$'\t'}"
+                a="${line%%$'\t'*}" line="${line#*$'\t'}"
+                arr="${line%%$'\t'*}" key="${line#*$'\t'}"
                 # Split by hand: read with IFS=tab would merge an empty %Z.
-                id="${line%%$'\t'*}" line="${line#*$'\t'}"
-                wd="${line%%$'\t'*}" cmd="${line#*$'\t'}"
-                job_ids="$job_ids $id"
-                f="$job_cache/$id"
-                [ -e "$f" ] && continue
+                wd="${key%%$'\t'*}" cmd="${key#*$'\t'}"
+                # The cache entry: the array job id, or <id>.<k> for tasks of
+                # it with another working directory or command. A name with no
+                # .key yet is new, unless this listing already took it (when
+                # writing its .key failed).
+                name="$arr" k=0
+                while :; do
+                    if [ -e "$job_cache/$name.key" ]; then
+                        prev=""
+                        IFS= read -r -d '' prev < "$job_cache/$name.key" || true
+                        [ "$prev" = "$key" ] && break
+                    else
+                        case "$job_ids " in *" $name "*) ;; *) break ;; esac
+                    fi
+                    k=$((k + 1)) name="$arr.$k"
+                done
+                job_ids="$job_ids $name"
+                job_tasks=$((job_tasks + n))
+                if [ "$n" -gt 1 ] || [ "$a" != "$arr" ]; then
+                    job_arrays=$((job_arrays + 1)) job_array_tasks=$((job_array_tasks + n))
+                    job_labels="$job_labels$name"$'\t'"array job $arr, $n task(s)"$'\n'
+                fi
+                [ -e "$job_cache/$name.key" ] && continue
+                debug "reading the job text of $arr ($n task(s))"
+                f="$job_cache/$name"
                 {
                     printf 'WorkDir=%s\nCommand=%s\n' "$wd" "$cmd"
                     # The script as it is on disk; when it cannot be read,
@@ -202,13 +257,14 @@ refresh_jobs() {
                     if [ -f "$cmd" ] && [ -r "$cmd" ]; then
                         cat_small "$cmd"
                     else
-                        scontrol write batch_script "$id" - 2>/dev/null || true
+                        scontrol write batch_script "$a" - 2>/dev/null || true
                     fi
-                } > "$f.tmp" && mv "$f.tmp" "$f" && cache_job_dirs "$f"
-            done <<<"$ids" ;;
+                } > "$f.tmp" && mv "$f.tmp" "$f" && cache_job_dirs "$f" \
+                    && printf '%s' "$key" > "$f.key"
+            done <<<"$groups" ;;
         sge)
             if ! ids="$(qstat -u "$sched_user" 2>"$err")"; then
-                job_query_failed=1 job_fail_why="qstat failed: $(head -n 1 "$err")"; return 0
+                jobs_failed "qstat failed: $(head -n 1 "$err")"; return 0
             fi
             # With jobs, Grid Engine's list starts with a job-ID header line.
             # Anything else, such as the usage line of a site's qstat wrapper
@@ -216,19 +272,26 @@ refresh_jobs() {
             if [ -n "$ids" ]; then
                 case "$(head -n 1 <<<"$ids")" in
                     *job-ID*) ;;
-                    *) job_query_failed=1 job_fail_why="qstat -u printed something that is not a job list: $(head -n 1 <<<"$ids")"; return 0 ;;
+                    *) jobs_failed "qstat -u printed something that is not a job list: $(head -n 1 <<<"$ids")"; return 0 ;;
                 esac
             fi
+            if [ "$job_list_ok" = 1 ] && [ "$ids" = "$job_list_prev" ]; then
+                debug "job list unchanged since the last check; nothing read again"; return 0
+            fi
+            job_list_ok=0 job_ids="" job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0
+            # One line per job id: qstat -u lists an array job's running
+            # tasks under the same id.
             ids="$(awk 'NR > 2 && $1 ~ /^[0-9]+$/ { print $1 }' <<<"$ids" | sort -u)"
             for id in $ids; do
                 f="$job_cache/$id"
                 if [ -e "$f" ]; then job_ids="$job_ids $id"; continue; fi
+                debug "reading the job text of $id"
                 # cwd:, script_file: and the script file.
                 if ! qstat -j "$id" > "$f.tmp" 2>"$err"; then
                     rm -f "$f.tmp"
                     # A job that ended since `qstat -u` is no longer in use.
                     if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then continue; fi
-                    job_query_failed=1 job_fail_why="qstat -j $id failed: $(head -n 1 "$err")"; return 0
+                    jobs_failed "qstat -j $id failed: $(head -n 1 "$err")"; return 0
                 fi
                 cmd="$(awk -F': *' '$1 == "script_file" { print $2; exit }' "$f.tmp")"
                 case "$cmd" in
@@ -240,9 +303,38 @@ refresh_jobs() {
                 cat_small "$cmd" >> "$f.tmp" || true
                 mv "$f.tmp" "$f" && cache_job_dirs "$f"
                 job_ids="$job_ids $id"
-            done ;;
+            done
+            job_tasks="$(wc -w <<<"$job_ids" | tr -d ' ')" ;;
         *) return 0 ;;
     esac
+    build_job_table
+    job_list_prev="$ids" job_list_ok=1
+}
+
+# Write the table job_using looks a worktree up in: job_cache/table.r has one
+# line per path a job runs from, "d<physical path>", and job_cache/table.l the
+# same line number "<entry>\t<path>". A job whose .dirs cannot be read has the
+# line "x" there, which matches every worktree, so it is kept. Jobs are in
+# job_ids order, and each job's paths in its .dirs order, so the first match
+# is the one the loop over every job found before.
+build_job_table() {
+    local id tok r
+    for id in $job_ids; do
+        { while IFS=$'\t' read -r tok r; do
+            printf 'd%s\n' "$r" >&3
+            printf '%s\t%s\n' "$id" "$tok" >&4
+        done < "$job_cache/$id.dirs"; } 2>/dev/null || { echo x >&3; printf '%s\t\n' "$id" >&4; }
+    done 3> "$job_cache/table.r" 4> "$job_cache/table.l"
+}
+
+# How a KEEP line names cache entry $1: "array job 5000, 200 task(s)" for a
+# Slurm array job, else "job <id>".
+job_label() {
+    local l
+    while IFS= read -r l; do
+        case "$l" in "$1"$'\t'*) echo "${l#*$'\t'}"; return 0 ;; esac
+    done <<<"$job_labels"
+    echo "job $1"
 }
 
 # The extended regex that matches the path $1 as a whole path: the next
@@ -304,30 +396,47 @@ cache_job_dirs() {
     done < <(job_dirs "$1") > "$1.dirs"
 }
 
-# Print "<id> (<why>)" for a job that uses worktree $1, and return 0.
+# Print "job <id> (<why>)", or "array job <id>, <n> task(s) (<why>)", for a
+# job that uses worktree $1, and return 0.
 #   - runs from it: a path job_dirs finds resolves into the worktree, through
-#     any symlink (a "current" link to the worktree, say).
+#     any symlink (a "current" link to the worktree, say). One awk over the
+#     table build_job_table wrote, not a loop over every job.
 #   - names it: the job text names the worktree's path, or a path containing
 #     its name resolves into it, as a `cd` in the script body would. A job may
 #     name it through a symlink, such as a /tmp that is a link to another
 #     disk, or a link in the home directory to project storage.
 job_using() {
-    local id phys tok r hits rc=0
+    local id phys tok r hits nr line rc=0
     [ -n "$job_ids" ] || return 1
     phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
-    for id in $job_ids; do
-        while IFS=$'\t' read -r tok r; do
-            case "$r" in
-                "$phys"|"$phys"/*) echo "$id (runs from $tok)"; return 0 ;;
-            esac
-        done < "$job_cache/$id.dirs" || { echo "$id (its paths could not be read)"; return 0; }
-    done
-    # One grep over every job's text; the ids are numbers, so the file
-    # names need no quoting. -a: a stray binary byte must not hide a match.
+    # The first line whose path is the worktree or under it, or an "x" line.
+    # The path comes in through the environment: awk -v would expand
+    # backslashes in it.
+    nr="$(P="$phys" LC_ALL=C awk '
+        BEGIN { p = ENVIRON["P"]; q = p "/" }
+        $0 == "x" { print NR; exit }
+        substr($0, 1, 1) == "d" {
+            r = substr($0, 2)
+            if (r == p || substr(r, 1, length(q)) == q) { print NR; exit }
+        }
+    ' "$job_cache/table.r")" || { echo "job ? (the job paths could not be read)"; return 0; }
+    if [ -n "$nr" ]; then
+        line="$(sed -n "${nr}p" "$job_cache/table.l")" || { echo "job ? (the job paths could not be read)"; return 0; }
+        id="${line%%$'\t'*}" tok="${line#*$'\t'}"
+        if [ -n "$tok" ]; then
+            echo "$(job_label "$id") (runs from $tok)"
+        else
+            echo "$(job_label "$id") (its paths could not be read)"
+        fi
+        return 0
+    fi
+    # One grep over every job's text; the entries are numbers (with .<k>),
+    # so the file names need no quoting. -a: a stray binary byte must not
+    # hide a match.
     # shellcheck disable=SC2086
     hits="$(cd "$job_cache" && grep -laE -e "$(path_re "$1")" -e "$(path_re "$phys")" -- $job_ids 2>/dev/null)" || rc=$?
     case "$rc" in
-        0) echo "${hits%%$'\n'*} (its script names it)"; return 0 ;;
+        0) echo "$(job_label "${hits%%$'\n'*}") (its script names it)"; return 0 ;;
         1) ;;
         *) echo "? (the job texts could not be searched)"; return 0 ;;
     esac
@@ -341,7 +450,7 @@ job_using() {
         id="${tok%%:*}" tok="${tok#*:}"
         r="$(resolve_path "$tok")" || continue
         case "$r" in
-            "$phys"|"$phys"/*) echo "$id (its script names it)"; return 0 ;;
+            "$phys"|"$phys"/*) echo "$(job_label "$id") (its script names it)"; return 0 ;;
         esac
     done <<<"$hits"
     return 1
@@ -436,7 +545,7 @@ in_use_reason() {
     elif [ "$proc_state" = failed ]; then
         echo "could not list your processes ($proc_fail_why)"
     elif why="$(job_using "$1")"; then
-        echo "in use by job $why"
+        echo "in use by $why"
     elif why="$(proc_using "$1")"; then
         echo "in use by process $why"
     elif age="$(recent_age "$1" "${2:-}")"; then
@@ -636,7 +745,11 @@ cleanup() {
     elif [ "$job_query_failed" = 1 ]; then
         echo "  note: listing your batch jobs failed ($job_fail_why); clean, merged worktrees are kept."
     else
-        echo "  batch jobs: $(wc -w <<<"$job_ids" | tr -d ' ') running or pending job(s) of $sched_user checked with $sched_cmd"
+        line="  batch jobs: $job_tasks running or pending job(s) of $sched_user checked with $sched_cmd"
+        if [ "$job_arrays" -gt 0 ]; then
+            line="$line, $job_array_tasks of them tasks of $job_arrays array job(s)"
+        fi
+        echo "$line"
     fi
     case "$proc_state" in
         none) echo "  note: no $proc_root here; worktrees were not checked for processes using them." ;;
@@ -1030,8 +1143,9 @@ self_test() {
     expect_ref absent unmerged
     expect_ref present wt-dirty
     # In-use checks. Every worktree below is clean and at main, so only
-    # an in-use check keeps it. The stub squeue prints "id<TAB>WorkDir<TAB>
-    # command" lines, as `squeue -o '%A\t%Z\t%o'` does:
+    # an in-use check keeps it. The stub squeue prints "id<TAB>array job id
+    # <TAB>WorkDir<TAB>command" lines, as `squeue -o '%A\t%F\t%Z\t%o'` does
+    # (for a job that is not an array, %F is its own id):
     #   4242: WorkDir wt-job-2; its command file on disk has `cd wt-cmdfile`.
     #   4343: its command file cannot be read, so the script comes from the
     #         stub `scontrol write batch_script`, which cds to wt-script
@@ -1076,14 +1190,14 @@ T=@TMP@
 d="$(dirname "$0")"
 n=$(($(cat "$d/calls" 2>/dev/null || echo 0) + 1))
 echo "$n" > "$d/calls"
-printf '4242\t%s/wt-job-2\t%s/logs/job4242.sbatch.sh\n' "$T" "$T"
-printf '4343\t/elsewhere\t/elsewhere/b.sh\n'
-printf '4444\t%s/current/src\t%s/out/jobs/20261202-000000-abc123/job.sbatch.sh\n' "$T" "$T"
-if [ "$n" -gt 1 ]; then printf '4545\t%s/wt-late\t/elsewhere/c.sh\n' "$T"; fi
-printf '4646\t%s/my link/src\t/elsewhere/d.sh\n' "$T"
-printf '4747\t/elsewhere\t%s/flink.sh\n' "$T"
-printf '4848\t/elsewhere\t%s/logs/job4848.sh\n' "$T"
-printf '4949\t%s/cur3\t%s/logs/prog\n' "$T" "$T"
+printf '4242\t4242\t%s/wt-job-2\t%s/logs/job4242.sbatch.sh\n' "$T" "$T"
+printf '4343\t4343\t/elsewhere\t/elsewhere/b.sh\n'
+printf '4444\t4444\t%s/current/src\t%s/out/jobs/20261202-000000-abc123/job.sbatch.sh\n' "$T" "$T"
+if [ "$n" -gt 1 ]; then printf '4545\t4545\t%s/wt-late\t/elsewhere/c.sh\n' "$T"; fi
+printf '4646\t4646\t%s/my link/src\t/elsewhere/d.sh\n' "$T"
+printf '4747\t4747\t/elsewhere\t%s/flink.sh\n' "$T"
+printf '4848\t4848\t/elsewhere\t%s/logs/job4848.sh\n' "$T"
+printf '4949\t4949\t%s/cur3\t%s/logs/prog\n' "$T" "$T"
 EOF
         cat > "$tmp/bin-slurm/scontrol" <<'EOF'
 #!/bin/sh
@@ -1216,6 +1330,86 @@ EOF
     done
     expect_ref present fresh
 
+    # An array job: squeue lists tasks 5001-5200 of array job 5000 (%F),
+    # with WorkDir wt-arr and a command that cannot be read, so its script
+    # comes from the stub `scontrol write batch_script`, which logs each call
+    # and cds to wt-arr-cd. Job 5300 is not an array; its WorkDir is
+    # wt-arr-solo. From the second squeue call on, task 5201 of the same
+    # array job is listed too. wt-arr is a prefix of the other names.
+    (
+        set -e
+        for w in wt-arr wt-arr-cd wt-arr-solo wt-arr-free; do
+            git -C "$tmp/work" worktree add -q --detach "$tmp/$w" main
+        done
+        mkdir -p "$tmp/bin-array"
+        cat > "$tmp/bin-array/squeue" <<'EOF'
+#!/bin/sh
+T=@TMP@
+d="$(dirname "$0")"
+n=$(($(cat "$d/calls" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$d/calls"
+i=5001
+while [ "$i" -le 5200 ]; do
+    printf '%s\t5000\t%s/wt-arr\t/elsewhere/arr.sh\n' "$i" "$T"
+    i=$((i + 1))
+done
+printf '5300\t5300\t%s/wt-arr-solo\t/elsewhere/solo.sh\n' "$T"
+if [ "$n" -gt 1 ]; then printf '5201\t5000\t%s/wt-arr\t/elsewhere/arr.sh\n' "$T"; fi
+EOF
+        cat > "$tmp/bin-array/scontrol" <<'EOF'
+#!/bin/sh
+T=@TMP@
+echo "$*" >> "$(dirname "$0")/scontrol.log"
+[ "$1 $2" = "write batch_script" ] || exit 1
+if [ "$3" = 5300 ]; then printf '#!/bin/bash\n./run.sh\n'; else printf '#!/bin/bash\ncd %s/wt-arr-cd\n./run.sh\n' "$T"; fi
+EOF
+        sed -i.orig "s|@TMP@|$tmp|" "$tmp/bin-array/squeue" "$tmp/bin-array/scontrol"
+        chmod +x "$tmp/bin-array/squeue" "$tmp/bin-array/scontrol"
+        backdate "$tmp"/wt-arr* "$tmp"/work/.git/worktrees/wt-arr*
+    ) || { echo "FAIL: could not build the array-job fixture"; return 1; }
+    # expect_count <description> <expected> <file>: the file has that many lines.
+    expect_count() {
+        local got
+        got="$(wc -l < "$3" 2>/dev/null | tr -d ' ')" || got=0
+        if [ "${got:-0}" = "$2" ]; then echo "  ok    $1"
+        else echo "  FAIL  $1 (expected $2 line(s) in ${3##*/}, got ${got:-0})"; fails=$((fails + 1)); fi
+    }
+
+    echo "in use: stub Slurm array job of 200 tasks:"
+    rm -f "$tmp/bin-array/calls" "$tmp/bin-array/scontrol.log"
+    out="$(PATH="$tmp/bin-array:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "tasks are counted, with the array job" 'batch jobs: 201 running or pending job\(s\) of .* checked with squeue, 200 of them tasks of 1 array job\(s\)'
+    expect "worktree an array job runs from is kept, the array job named once" 'KEEP    .*/wt-arr  .*in use by array job 5000, 200 task\(s\) \(runs from .*/wt-arr\)$'
+    expect "worktree an array job's script names is kept" 'KEEP    .*/wt-arr-cd  .*in use by array job 5000, 200 task\(s\) \(its script names it\)$'
+    expect "a job that is not an array is named as before" 'KEEP    .*/wt-arr-solo  .*in use by job 5300 \(runs from .*/wt-arr-solo\)$'
+    expect "an unused worktree is deleted" 'DELETE  .*/wt-arr-free  '
+    if grep -qE 'job (500[1-9]|50[1-9][0-9]|51[0-9][0-9]|5200)' <<<"$out"; then
+        echo "  FAIL  a task of the array job is named on its own"; fails=$((fails + 1))
+    else
+        echo "  ok    no task of the array job is named on its own"
+    fi
+    expect_count "the array job's script is read once (one scontrol call per job)" 2 "$tmp/bin-array/scontrol.log"
+
+    echo "in use: stub Slurm array job, --execute:"
+    rm -f "$tmp/bin-array/calls" "$tmp/bin-array/scontrol.log"
+    out="$(PATH="$tmp/bin-array:$PATH" GIT_CLEANUP_SCHEDULER=slurm GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect "unused worktree is removed" 'removed worktree .*/wt-arr-free$'
+    expect "an unchanged job list is not read again" '^debug: job list unchanged since the last check; nothing read again$'
+    expect_count "a new task of a known array job is not read again" 2 "$tmp/bin-array/scontrol.log"
+    if [ "$(grep -c '^debug: reading the job text of ' <<<"$out")" = 2 ]; then
+        echo "  ok    two job texts read in the whole run"
+    else
+        echo "  FAIL  expected two job texts read, got: $(grep -c '^debug: reading the job text of ' <<<"$out")"; fails=$((fails + 1))
+    fi
+    if [ "$(cat "$tmp/bin-array/calls" 2>/dev/null || echo 0)" -ge 3 ]; then
+        echo "  ok    squeue asked again before each deletion"
+    else
+        echo "  FAIL  squeue was not asked again before each deletion"; fails=$((fails + 1))
+    fi
+    for w in wt-arr wt-arr-cd wt-arr-solo; do
+        if [ -d "$tmp/$w" ]; then echo "  ok    $w kept"; else echo "  FAIL  $w should be kept"; fails=$((fails + 1)); fi
+    done
+    if [ -d "$tmp/wt-arr-free" ]; then echo "  FAIL  wt-arr-free should be removed"; fails=$((fails + 1)); else echo "  ok    wt-arr-free removed"; fi
 
     # A stub git in front of the real one. For a worktree named wt-fail-*,
     # `git worktree remove` unregisters and deletes it, puts its files and a
