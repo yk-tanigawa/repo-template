@@ -146,7 +146,7 @@ To change a running subagent's task, send it a message when the tool supports th
 
 ### Several Agents at Once
 
-Run at most two or three background agents at a time, because every added agent means more merge conflicts between branches and reaches usage limits sooner. Start the next task when a slot frees.
+Run at most two or three background agents at a time, because every added agent means more merge conflicts between branches and reaches usage limits sooner. Start the next task when a slot frees. Open each independent task's work as its own pull request.
 
 - Give each agent its own scratch directory, as well as its own branch (see "One Editor per File").
 - No agent deletes files it did not create, unless its task names them.
@@ -180,11 +180,12 @@ Name the tasks file `YYYY-MM-DD-HHMMSSZ-<session>-tasks.md`, with the time it wa
 The manager writes the tasks file when it delegates, before any subagent starts work, and updates it as each task is accepted or fails its check. It lists each task with these fields:
 
 - **Task:** what the task is.
-- **Subagent:** the agent name that runs it.
+- **Subagent:** the agent name that runs it. Agent IDs do not survive a new session, so the brief below, not the ID, is what restarts the task.
+- **Brief:** a short prompt that is enough to start a fresh agent on the task without the earlier conversation: the goal, the files and docs to read, and what is already ruled out.
 - **Staffing:** the model or tier that runs it and, in one phrase, why, such as "faster tier: mechanical rename from a fixed list". A resumed session then staffs a redo the same way, or changes it on purpose.
 - **Deliverables:** what the task must produce (see "Declare Deliverables and Checks").
 - **Check:** the commands or observations that show the deliverables are there.
-- **Where:** the branch, the worktree path, or the scratch path, relative to the main checkout where possible.
+- **Where:** the branch, the worktree path, the scratch path, and the path of the agent's report, relative to the main checkout where possible.
 - **Status:** `pending`, `accepted`, `failed-check`, or `redo`.
 
 ### What a Handoff Contains
@@ -224,6 +225,6 @@ Resuming does not depend on handoffs. It starts from the tasks file and the curr
 
 ### Resolved Handoffs
 
-When the work a handoff describes is finished and its results are recorded where they belong, such as in commits, pull requests, and issue comments, delete the handoff. Delete the subagent handoffs it lists at the same time. Delete the session's tasks file when every task in it is accepted and recorded, or the person has dropped it. The directory then holds only pending work, so a resuming agent can read everything in it.
+When the work a handoff describes is finished and its results are recorded where they belong, such as in commits, pull requests, and issue comments, delete the handoff. Delete the subagent handoffs it lists at the same time. When a task's pull request merges, also delete that task's reports and reviews and drop its row from the tasks file. Delete the session's tasks file when every task in it is accepted and recorded, or the person has dropped it. The directory then holds only pending work, so a resuming agent can read everything in it.
 
 These files are untracked, so a deleted file cannot be recovered. Check that nothing in it is still pending before deleting it.
