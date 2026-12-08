@@ -28,7 +28,7 @@ If the project uses an external Box, Drive, raw-data, private-data, or other ext
 
 ### The .env.local Format
 
-git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code and exports its variables to every recipe. A line such as `X := $(shell ...)` would run during `make help`, a backtick in a value could run inside a recipe, and a setting such as `GIT_CLEANUP_ARGS=--execute` would turn a dry run into a deletion. So before including the file, `Makefile` runs `scripts/check_env_local.sh .env.local .env.local.example` and stops every target, dry runs (`make -n`) included, unless the check prints `OK`. The error names the refused line numbers and reasons, never the values.
+git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code and exports its variables to every recipe. A line such as `X := $(shell ...)` would run during `make help`, a backtick in a value could run inside a recipe, and a setting such as `GIT_CLEANUP_ARGS=--execute` would turn a dry run into a deletion. So before including the file, `Makefile` runs `scripts/check_env_local.sh --copy .env.local .env.local.example` and stops every target, dry runs (`make -n`) included, when the check refuses a line. The error names the refused line numbers and reasons, never the values.
 
 `.env.local` may hold only:
 
@@ -38,7 +38,9 @@ git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code
 
 `include`, `override`, `export`, `define`, `$(eval ...)`, target-specific settings, rules, recipe lines, a NUL byte and a carriage return (Windows line endings) are refused.
 
-**Names.** `NAME` must appear in `.env.local.example` on a line that starts with `NAME=` or `# NAME=`. Names that make reserves (`MAKE*`, `MFLAGS`, `GNUMAKEFLAGS`, `SHELL`, `VPATH`, `CURDIR`, `SUFFIXES`) and make directive words are refused even when listed. Script paths and the destructive `GIT_CLEANUP_ARGS=--execute` flag are deliberately not listed, so they can be given only on the command line. To add a variable, add its line to `.env.local.example`.
+**Names.** A name is listed when it appears in `.env.local.example` on a line that starts with `NAME=` or `# NAME=`. Names that make reserves (`MAKE*`, `MFLAGS`, `GNUMAKEFLAGS`, `SHELL`, `VPATH`, `CURDIR`, `SUFFIXES`) and make directive words are refused even when listed. Script paths and the destructive `GIT_CLEANUP_ARGS=--execute` flag are deliberately not listed, so they take effect only on the command line. To add a variable, add its line to `.env.local.example`.
+
+**Unlisted names.** A `NAME=value` line whose name `.env.local.example` does not list is left out with a warning, and the run goes on. The warning names the line number and the name, never the value. Such a line usually comes from a newer branch: `make worktree-setup` copies the main checkout's `.env.local` into each worktree, so a variable that the default branch added reaches worktrees on branches cut before it. To silence the warning, rebase the branch or delete the line from that worktree's copy. The value of an unlisted name must still follow the path-variable rules below, so a `$`, a control character or a trailing backslash stops make as for any other line. To leave the lines out, the check writes a copy of `.env.local` with them blanked to a new file in `$TMPDIR` that only you can read (`/tmp` when the `$TMPDIR` path has a character other than letters, digits and `_ . / -`), and `make` includes that copy and deletes it.
 
 **Values.** There are two classes:
 
@@ -47,7 +49,9 @@ git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code
 
 Write values without quotes, because make keeps quote characters as part of the value. A `#` starts a make comment, so a value ends at the first `#`.
 
-`make check-env-local` runs the checker's self-test, which covers each refused form, both value classes, `.env.local.example` checking against itself, and hostile `.env.local` files run through a throwaway copy of `Makefile`. `make test` runs it.
+Run `make` from the repository root. `make` reads `.env.local` from the current directory, and the check script and `.env.local.example` from the directory of `Makefile`, so `make -f <path>/Makefile` run from elsewhere checks and reads that directory's `.env.local`. A space in the path of `Makefile` is handled.
+
+`make check-env-local` runs the checker's self-test, which covers each refused form, unlisted names, both value classes, `.env.local.example` checking against itself, and hostile `.env.local` files run through a throwaway copy of `Makefile`. `make test` runs it.
 
 ## Related Repositories
 
@@ -196,7 +200,7 @@ Document the underlying commands here after adoption.
 | `make check-lint` | `scripts/lint.sh --self-test` | Fixture test on a throwaway repository: which files are checked, a finding from each tool, and both ways of skipping. Checks that need a missing tool are not run, and the test says so. `make test` runs it |
 | `make check-ssot` | `scripts/ssot_check.py --test`, then `scripts/ssot_check.py $(SSOT_CHECK_ARGS)` | Self-test on synthetic fixtures (including a skill bullet that restates a doc rule, its pointer version, a broken section pointer, and a memory note that restates a rule), then the single-source-of-truth checks configured in `ssot.toml`. `SSOT_CHECK_ARGS=--all` also lists the review-only findings; `SSOT_MEMORY_DIR=<path>` adds an agent memory directory. See "The Single-Source-of-Truth Check" in `docs/agent-instructions.md`. `make test` runs it |
 | `make check-worktree-setup` | `scripts/worktree_setup.sh --self-test` | Fixture test on a throwaway repository with two linked worktrees: the copy is made from a subdirectory and matches the main worktree's file, its contents are not printed, an existing `.env.local` is not overwritten, the main worktree has nothing to copy, a main worktree without `.env.local` is reported, and the `--hint` output. `make test` runs it |
-| `make check-env-local` | `scripts/check_env_local.sh --self-test` | Fixture test of the `.env.local` check that runs before every target: each refused form with line numbers and no values printed, NUL and carriage return, reserved and unlisted names, both value classes, `.env.local.example` against itself, and a throwaway copy of `Makefile` where hostile `.env.local` files stop `make help` and `make -n`, hostile path values reach `setup-data`, `setup-related-repos` and `lint` without running code, and a missing or broken check script stops the run. See [The .env.local Format](#the-envlocal-format). `make test` runs it |
+| `make check-env-local` | `scripts/check_env_local.sh --self-test` | Fixture test of the `.env.local` check that runs before every target: each refused form with line numbers and no values printed, NUL and carriage return, reserved names, unlisted names (reported by line and name without the value, refused when the value has a `$`, a control character or a trailing backslash), the `--copy` file (unlisted lines blanked, owner-only, not written to a `$TMPDIR` with a space), both value classes, `.env.local.example` against itself, and a throwaway copy of `Makefile` where hostile `.env.local` files stop `make help` and `make -n`, an unlisted name is warned about and left out of make and the recipe environment with listed settings kept and no copy left behind, `GIT_CLEANUP_ARGS=--execute` is left out of `make -n git-cleanup`, `make -f` from another directory works when the Makefile's directory has a space, hostile path values reach `setup-data`, `setup-related-repos` and `lint` without running code, and a missing or broken check script, or an `UNLISTED` verdict without a copy, stops the run. See [The .env.local Format](#the-envlocal-format). `make test` runs it |
 
 If an agent discovers a command that should be reused, it should add or update a `Makefile` target rather than relying on a one-off shell command in future work.
 
@@ -314,3 +318,5 @@ Avoid broad ignore rules for file types that may also contain intentional source
 ## Troubleshooting Notes
 
 Record durable fixes here when local setup has project-specific constraints, such as a pinned Ruby version, a required Quarto extension, a specific Hugo module, or a Python environment needed for PDF tooling.
+
+- **`make` warns that `.env.local.example` does not list a name.** The line usually holds a variable that a newer branch added, in a `.env.local` copied from the main checkout. `make` leaves the line out and goes on. Rebase the branch, or delete the line from this worktree's `.env.local`. See "Unlisted names" in [The .env.local Format](#the-envlocal-format).
