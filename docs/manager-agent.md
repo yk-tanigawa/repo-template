@@ -146,8 +146,9 @@ To change a running subagent's task, send it a message when the tool supports th
 
 ### Several Agents at Once
 
-Run at most two or three background agents at a time, because every added agent means more merge conflicts between branches and reaches usage limits sooner. Start the next task when a slot frees. Open each independent task's work as its own pull request.
+Run at most two or three background agents at a time, because every added agent means more merge conflicts between branches and reaches usage limits sooner. Start the next task when a slot frees.
 
+- Open each independent task's work as its own pull request, so that each is reviewed and merged on its own.
 - Give each agent its own scratch directory, as well as its own branch (see "One Editor per File").
 - No agent deletes files it did not create, unless its task names them.
 - An agent that watches an issue or pull request for replies keeps a persistent record of the comment IDs it has handled, such as a file in its scratch directory. Re-arming the watch, after a restart or a timeout, then cannot drop a comment.
@@ -185,7 +186,7 @@ The manager writes the tasks file when it delegates, before any subagent starts 
 - **Staffing:** the model or tier that runs it and, in one phrase, why, such as "faster tier: mechanical rename from a fixed list". A resumed session then staffs a redo the same way, or changes it on purpose.
 - **Deliverables:** what the task must produce (see "Declare Deliverables and Checks").
 - **Check:** the commands or observations that show the deliverables are there.
-- **Where:** the branch, the worktree path, the scratch path, and the path of the agent's report, relative to the main checkout where possible.
+- **Where:** the branch, the worktree path, the scratch path, and the paths of the agent's report and reviews, relative to the main checkout where possible.
 - **Status:** `pending`, `accepted`, `failed-check`, or `redo`.
 
 ### What a Handoff Contains
