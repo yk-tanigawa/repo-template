@@ -3,44 +3,59 @@
 # Makefile includes it. See docs/local-development.md ("Environment Files").
 #
 # Usage:
-#   scripts/check_env_local.sh <file> <example>  check <file> against <example>
-#   scripts/check_env_local.sh --self-test       run the fixture test
+#   scripts/check_env_local.sh <file> <example>         check <file> against <example>
+#   scripts/check_env_local.sh --copy <file> <example>  the same, as Makefile runs it
+#   scripts/check_env_local.sh --self-test              run the fixture test
 #
 # Makefile includes .env.local as make code and exports its variables to every
 # recipe, and git ignores the file, so nobody reviews it. Makefile runs this
-# check first and stops every target, dry runs included, unless it prints OK.
+# check first and stops every target, dry runs included, unless it prints OK
+# or UNLISTED.
 #
 # Allowed lines:
 # - blank lines;
 # - `#` comments, which may be indented and must not end in a backslash;
 # - NAME=value, with NAME at the start of the line, optional blanks before the
 #   `=`, and only a plain `=` (not :=, ::=, +=, ?= or !=).
-# NAME must appear in <example> on a line that starts with NAME= or # NAME=,
-# and must not be a name make reserves (MAKE*, MFLAGS, GNUMAKEFLAGS, SHELL,
-# VPATH, CURDIR, SUFFIXES) or a make directive word.
+# NAME must not be a name make reserves (MAKE*, MFLAGS, GNUMAKEFLAGS, SHELL,
+# VPATH, CURDIR, SUFFIXES) or a make directive word. A listed NAME is one that
+# appears in <example> on a line that starts with NAME= or # NAME=.
 #
 # Values: a path variable, one whose line in <example> has a trailing comment
 # starting with `# path`, may hold any byte except `$` and ASCII control
 # characters (tab included), and must not end in a backslash. Any other
 # variable may hold only letters, digits, spaces and the characters _./:@%+,=~#-
 #
+# Unlisted names: a NAME=value line whose NAME <example> does not list, such
+# as one that a newer branch's example lists, is not refused when its value
+# follows the path-variable rules. It is reported, and make leaves it out.
+#
 # A NUL byte or a carriage return anywhere in the file is refused.
 #
-# Output: exactly OK, or `line N (reason); line M (reason)`. It names line
-# numbers and reasons, and never a line's text or value.
+# Output, one line, naming line numbers, reasons and unlisted names, and never
+# a value:
+# - OK: every line is allowed and every name listed.
+# - UNLISTED line N (NAME); line M (NAME): every line is allowed, and these
+#   lines have unlisted names. With --copy, a copy of <file> with those lines
+#   blanked is written to a new file only its owner can read, in $TMPDIR (or
+#   /tmp when the $TMPDIR path has a character other than A-Za-z0-9_./-), and
+#   its path follows UNLISTED: `UNLISTED /path line N (NAME)`. Makefile
+#   includes that copy and deletes it.
+# - line N (reason); line M (reason): lines that are refused.
 #
-# Exit status: 0 when every line is allowed, 1 otherwise, 2 on a usage error.
+# Exit status: 0 for OK and UNLISTED, 1 otherwise, 2 on a usage error.
 
 set -uo pipefail
 export LC_ALL=C
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
 
 assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
 operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
 example_re='^#?[[:blank:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
 path_marker_re='^[^#]*#[[:blank:]]*path([^A-Za-z0-9_]|$)'
 nonpath_re='^[A-Za-z0-9 _./:@%+,=~#-]*$'
+copy_path_re='^/[A-Za-z0-9_./-]+$'
 control_re='[[:cntrl:]]'
 newline=$'\n'
 
@@ -53,10 +68,35 @@ reserved_name() {
     return 1
 }
 
+# path_value_reason <value>: the reason a path-variable value is refused, if any.
+path_value_reason() {
+    if [[ $1 == *'$'* ]]; then echo "a dollar sign"
+    elif [[ $1 =~ $control_re ]]; then echo "a control character"
+    elif [[ $1 == *\\ ]]; then echo "a trailing backslash"
+    fi
+}
+
+# write_copy <file> <unlisted line numbers, newline-separated>: write <file>
+# with those lines blanked to a new owner-only file; print its path.
+write_copy() {
+    local file="$1" skip="$2" dir copy="" line n=0
+    for dir in "${TMPDIR:-/tmp}" /tmp; do
+        copy="$(umask 077 && mktemp "$dir/env_local.XXXXXX" 2>/dev/null)" || { copy=""; continue; }
+        [[ $copy =~ $copy_path_re ]] && break
+        rm -f -- "$copy"; copy=""
+    done
+    [ -n "$copy" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [[ $skip == *"$newline$n$newline"* ]]; then echo; else printf '%s\n' "$line"; fi
+    done < "$file" > "$copy" || { rm -f -- "$copy"; return 1; }
+    echo "$copy"
+}
+
 check() {
-    local file="$1" example="$2"
-    local listed="$newline" paths="$newline"
-    local line name value chunk newlines n i out=""
+    local copy_mode="$1" file="$2" example="$3"
+    local listed="$newline" paths="$newline" skip="$newline"
+    local line name value chunk newlines n i why copy out="" unlisted=""
     local -a reasons=()
 
     note() { [ -n "${reasons[$1]:-}" ] || reasons[$1]="$2"; }
@@ -105,15 +145,19 @@ check() {
             if reserved_name "$name"; then
                 note "$n" "name reserved by make"
             elif [[ $listed != *"$newline$name$newline"* ]]; then
-                note "$n" "name not listed in the example file"
-            elif [[ $paths == *"$newline$name$newline"* ]]; then
-                if [[ $value == *'$'* ]]; then
-                    note "$n" "path value contains a dollar sign"
-                elif [[ $value =~ $control_re ]]; then
-                    note "$n" "path value contains a control character"
-                elif [[ $value == *\\ ]]; then
-                    note "$n" "path value ends in a backslash"
+                if [ -n "$(path_value_reason "$value")" ]; then
+                    note "$n" "unlisted name with a \$, a control character or a trailing backslash in its value"
+                else
+                    unlisted="$unlisted${unlisted:+; }line $n ($name)"
+                    skip="$skip$n$newline"
                 fi
+            elif [[ $paths == *"$newline$name$newline"* ]]; then
+                why="$(path_value_reason "$value")"
+                case "$why" in
+                    "a dollar sign") note "$n" "path value contains a dollar sign" ;;
+                    "a control character") note "$n" "path value contains a control character" ;;
+                    "a trailing backslash") note "$n" "path value ends in a backslash" ;;
+                esac
             elif ! [[ $value =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
             fi
@@ -124,8 +168,20 @@ check() {
         fi
     done < "$file"
 
-    if [ "${#reasons[@]}" = 0 ]; then
+    if [ "${#reasons[@]}" = 0 ] && [ -z "$unlisted" ]; then
         echo OK
+        return 0
+    fi
+    if [ "${#reasons[@]}" = 0 ]; then
+        if [ "$copy_mode" = copy ]; then
+            copy="$(write_copy "$file" "$skip")" || {
+                echo "cannot write a copy of the settings file without its unlisted lines"
+                return 1
+            }
+            echo "UNLISTED $copy $unlisted"
+        else
+            echo "UNLISTED $unlisted"
+        fi
         return 0
     fi
     for i in "${!reasons[@]}"; do
@@ -152,7 +208,7 @@ self_test() {
     # expect <description> <exact output>: also wants exit 1 for a refusal.
     expect() {
         local want_rc=1
-        [ "$2" = OK ] && want_rc=0
+        case "$2" in OK|UNLISTED*) want_rc=0 ;; esac
         if [ "$out" = "$2" ] && [ "$rc" = "$want_rc" ]; then ok "$1"
         else fail "$1"; echo "        got (exit $rc): $out"; echo "        want: $2"; fi
     }
@@ -207,12 +263,28 @@ EOF
     echo "names:"
     printf 'MAKEFLAGS=SECRET\nSHELL=/bin/sh\nMAKEFILES=x\nVPATH=x\noverride=x\nNOT_LISTED=SECRET\n' > "$tmp/env"
     run "$tmp/env"
-    expect "reserved names are refused even when listed; an unlisted name is refused" "line 1 (name reserved by make); line 2 (name reserved by make); line 3 (name reserved by make); line 4 (name reserved by make); line 5 (name reserved by make); line 6 (name not listed in the example file)"
+    expect "reserved names are refused even when listed; an unlisted name alone does not refuse" "line 1 (name reserved by make); line 2 (name reserved by make); line 3 (name reserved by make); line 4 (name reserved by make); line 5 (name reserved by make)"
     no_secret "names"
     printf 'BASH_ENV=/tmp/x\nSHELLOPTS=xtrace\nPS4=x\nPATH=/tmp\nGIT_CLEANUP_ARGS=--execute\nGIT_CLEANUP=x\nWORKTREE_SETUP=x\nPOST_IMAGE_ASSETS=x\n' > "$tmp/env"
     run "$tmp/env" "$root/.env.local.example"
-    local un="name not listed in the example file"
-    expect "BASH_ENV, SHELLOPTS, PS4, PATH and the script and flag variables are not in .env.local.example" "line 1 ($un); line 2 ($un); line 3 ($un); line 4 ($un); line 5 ($un); line 6 ($un); line 7 ($un); line 8 ($un)"
+    expect "BASH_ENV, SHELLOPTS, PS4, PATH and the script and flag variables are not in .env.local.example" "UNLISTED line 1 (BASH_ENV); line 2 (SHELLOPTS); line 3 (PS4); line 4 (PATH); line 5 (GIT_CLEANUP_ARGS); line 6 (GIT_CLEANUP); line 7 (WORKTREE_SETUP); line 8 (POST_IMAGE_ASSETS)"
+
+    echo "unlisted names:"
+    printf 'PLAIN=a\nNEW_ROOT=/SECRET/My Box (2025)/it'"'"'s `x`; & 日本\n# comment\nNEW_FLAG = SECRET\nROOT=/b\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "well-formed lines with unlisted names are named, with line numbers" "UNLISTED line 2 (NEW_ROOT); line 4 (NEW_FLAG)"
+    no_secret "unlisted names"
+    printf '%s\n' 'NEW=/a/$(SECRET)' $'NEW=/a/\tSECRET' 'NEW=/a/SECRET\' "NEW=/a/$(printf '\001')SECRET" 'NEW:=SECRET' 'NEW' > "$tmp/env"
+    run "$tmp/env"
+    local ul="unlisted name with a \$, a control character or a trailing backslash in its value"
+    expect "an unlisted name with \$, a control character or a trailing backslash, or any other form, is refused" "line 1 ($ul); line 2 ($ul); line 3 ($ul); line 4 ($ul); line 5 (only a plain = is allowed); line 6 (not a NAME=value setting, a comment or a blank line)"
+    no_secret "refused unlisted names"
+    printf 'NEW=/a\nPLAIN=`SECRET`\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "with a refused line, only the refusal is reported" "line 2 (value has a character not allowed outside path variables)"
+
+    echo "unlisted names, --copy:"
+    copy_tests "$tmp"
 
     echo "plain values:"
     printf '%s\n' 'PLAIN=a`SECRET`' 'PLAIN=a;SECRET' 'PLAIN=a(SECRET)' "PLAIN=a'SECRET" 'PLAIN=a"SECRET' \
@@ -246,6 +318,39 @@ EOF
 
     if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL - $fails check(s) failed."; return 1; fi
     echo "RESULT: OK - check_env_local.sh self-test passed."
+}
+
+# --copy: the copy make includes when some names are unlisted.
+copy_tests() {
+    local tmp="$1" copy re='^UNLISTED (/[^ ]+) line 2 \(NEW_ROOT\); line 4 \(NEW_FLAG\)$'
+    mkdir -p "$tmp/td" "$tmp/t d"
+    # copy_run <TMPDIR>: check $tmp/env with --copy; sets out, rc and copy.
+    copy_run() {
+        out="$(TMPDIR="$1" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
+        [[ $out =~ $re ]] && copy="${BASH_REMATCH[1]}"
+    }
+    printf 'PLAIN=a\nNEW_ROOT=/SECRET y\n# c\nNEW_FLAG=SECRET\nROOT=/b' > "$tmp/env"
+    copy_run "$tmp/td"
+    if [ "$rc" = 0 ] && [ -n "$copy" ] && [ "${copy%/*}" = "$tmp/td" ]; then ok "prints UNLISTED, a copy in TMPDIR, and the lines"
+    else fail "prints UNLISTED, a copy in TMPDIR, and the lines"; echo "        got (exit $rc): $out"; fi
+    no_secret "--copy"
+    if [ -n "$copy" ] && [ "$(cat "$copy")" = "$(printf 'PLAIN=a\n\n# c\n\nROOT=/b')" ]; then ok "the copy has each unlisted line blanked"
+    else fail "the copy has each unlisted line blanked"; fi
+    if [ -n "$copy" ] && [ -z "$(find "$copy" -perm -g=r)" ] && [ -z "$(find "$copy" -perm -o=r)" ]; then ok "only the owner can read the copy"
+    else fail "only the owner can read the copy"; fi
+    [ -n "$copy" ] && rm -f "$copy"
+    copy_run "$tmp/t d"
+    if [ "$rc" = 0 ] && [ -n "$copy" ] && [[ $copy != "$tmp/t d/"* ]]; then ok "a TMPDIR with a space is not used for the copy"
+    else fail "a TMPDIR with a space is not used for the copy"; echo "        got (exit $rc): $out"; fi
+    [ -n "$copy" ] && rm -f "$copy"
+    printf 'PLAIN=a\nROOT=/b\n' > "$tmp/env"
+    copy_run "$tmp/td"
+    expect "with every name listed, prints OK" OK
+    printf 'NEW=a\nPLAIN=`SECRET`\n' > "$tmp/env"
+    copy_run "$tmp/td"
+    expect "with a refused line, prints the refusal" "line 2 (value has a character not allowed outside path variables)"
+    if [ -z "$(find "$tmp/td" "$tmp/t d" -mindepth 1)" ]; then ok "no copy is left in TMPDIR"
+    else fail "no copy is left in TMPDIR"; find "$tmp/td" "$tmp/t d" -mindepth 1; fi
 }
 
 # Run the real Makefile, in a throwaway copy, against hostile .env.local files.
@@ -372,5 +477,10 @@ case "${1:-}" in
     --self-test) [ $# = 1 ] || { usage >&2; exit 2; }; self_test; exit $? ;;
     -h|--help) usage; exit 0 ;;
 esac
-[ $# = 2 ] || { usage >&2; exit 2; }
-check "$1" "$2"
+if [ "${1:-}" = --copy ]; then
+    [ $# = 3 ] || { usage >&2; exit 2; }
+    check copy "$2" "$3"
+else
+    [ $# = 2 ] || { usage >&2; exit 2; }
+    check plain "$1" "$2"
+fi
