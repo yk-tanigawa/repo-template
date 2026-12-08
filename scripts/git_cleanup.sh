@@ -35,8 +35,10 @@
 #     (its working directory, its batch script, or the script's --chdir or -wd
 #     resolves into the worktree), or its job text names the worktree's path.
 #     Slurm: one squeue call, and the script read from disk (scontrol write
-#     batch_script when it cannot be). Grid Engine: qstat. With neither, this
-#     check is skipped and the script says so.
+#     batch_script when it cannot be), once for all the tasks of an array job
+#     (squeue's %F), which a KEEP line names once with its task count. Grid
+#     Engine: qstat. With neither, this check is skipped and the script says
+#     so.
 #   - in use by a process: one of your processes on this host has its working
 #     directory in the worktree, or names it on its command line (/proc; on a
 #     system without /proc, such as macOS, this check is skipped and the script
@@ -46,9 +48,11 @@
 #     has just created.
 # When the job list or the process list cannot be read, every clean, merged
 # worktree is kept, with the reason. --execute runs the checks again right
-# before it deletes each worktree or leftover directory. GIT_CLEANUP_SCHEDULER=
-# slurm|sge|none overrides the scheduler detection, and GIT_CLEANUP_PROC_ROOT
-# the /proc it reads (the self-test uses both).
+# before it deletes each worktree or leftover directory; a job list identical
+# to the previous one is not read again, and only new jobs' scripts are read.
+# GIT_CLEANUP_SCHEDULER=slurm|sge|none overrides the scheduler detection,
+# GIT_CLEANUP_PROC_ROOT the /proc it reads, and GIT_CLEANUP_DEBUG=1 prints
+# what the job check reads (the self-test uses all three).
 #
 # Leftover directories: directories directly under
 # <main worktree>/.claude/worktrees/ that git does not list as worktrees, such
