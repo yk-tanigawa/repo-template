@@ -23,6 +23,8 @@ Delegate when a request needs substantial file editing, such as:
 
 Keep with the manager: quick lookups, reading a file to answer a question, a one-line edit the person is watching, and every decision that belongs to the person.
 
+Start an issue only when its blockers have cleared: each issue it is marked as blocked by has closed or its pull request has merged, and any pilot it depends on, such as one under review, has been approved. When the person asks to start a blocked issue, name the blocker and the rework it risks if the blocker changes, and wait for the answer before starting a subagent.
+
 ### Staffing: Match the Agent to the Task
 
 Choosing who does a task is part of the manager's job, as it is for a manager who staffs a team. Before delegating, the manager decides what capabilities the task needs and picks the agent to match.
@@ -141,6 +143,14 @@ Two agents editing the same files at once overwrite each other's changes or leav
 When two tasks must change the same file, run them one after the other. If they must run at the same time, keep the shared edits small and say in each pull request where they overlap.
 
 To change a running subagent's task, send it a message when the tool supports that, instead of starting a second agent on the same files.
+
+### Several Agents at Once
+
+Run at most two or three background agents at a time, because every added agent means more merge conflicts between branches and reaches usage limits sooner. Start the next task when a slot frees.
+
+- Give each agent its own scratch directory, as well as its own branch (see "One Editor per File").
+- No agent deletes files it did not create, unless its task names them.
+- An agent that watches an issue or pull request for replies keeps a persistent record of the comment IDs it has handled, such as a file in its scratch directory. Re-arming the watch, after a restart or a timeout, then cannot drop a comment.
 
 ## Pausing and Resuming
 
