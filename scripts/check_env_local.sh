@@ -56,6 +56,7 @@ example_re='^#?[[:blank:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
 path_marker_re='^[^#]*#[[:blank:]]*path([^A-Za-z0-9_]|$)'
 nonpath_re='^[A-Za-z0-9 _./:@%+,=~#-]*$'
 copy_path_re='^/[A-Za-z0-9_./-]+$'
+selftest_re='#(.*[;[:blank:]])?selftest=([A-Za-z-]+)([;[:blank:]]|$)'
 control_re='[[:cntrl:]]'
 newline=$'\n'
 
@@ -191,6 +192,26 @@ check() {
     return 1
 }
 
+# selftest_name <example> <role>: the variable that fills <role> in the make
+# checks of the self-test. A project that renames the PROJECT_ variables
+# declares each role on its line in <example>, in the trailing comment, as
+# `# path; selftest=external-data-root`. Without a declaration, the role
+# keeps its PROJECT_ name.
+selftest_name() {
+    local example="$1" role="$2" line
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ $line =~ $example_re ]] && [[ ${BASH_REMATCH[2]} =~ $selftest_re ]] && [ "${BASH_REMATCH[2]}" = "$role" ]; then
+            [[ $line =~ $example_re ]] && echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done < "$example"
+    case "$role" in
+        external-data-root) echo PROJECT_EXTERNAL_DATA_ROOT ;;
+        related-repos) echo PROJECT_RELATED_REPOS ;;
+        example-repo) echo PROJECT_EXAMPLE_REPO ;;
+    esac
+}
+
 self_test() {
     local script root tmp out rc fails=0 hostile
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -314,7 +335,24 @@ EOF
     run "$tmp/env" "$root/.env.local.example"
     expect "the example's settings with empty values pass" OK
 
+    echo "self-test roles:"
+    printf '%s\n' '# Header text: selftest=external-data-root is not a setting.' \
+        '# A_ROOT=          # path to data; selftest=external-data-root' \
+        '# B_LIST=x:C_REPO  # selftest=related-repos' \
+        '# C_REPO=/x        #  path;selftest=example-repo' \
+        '# D=selftest=related-repos' '# E=  # path; selftest=external-data-rootx' > "$tmp/roles"
+    roles_are() {  # roles_are <description> <example> <data root> <repos list> <repo path>
+        local got
+        got="$(selftest_name "$2" external-data-root) $(selftest_name "$2" related-repos) $(selftest_name "$2" example-repo)"
+        if [ "$got" = "$3 $4 $5" ]; then ok "$1"; else fail "$1"; echo "        got: $got"; echo "        want: $3 $4 $5"; fi
+    }
+    roles_are "markers after # path, alone, and with no space after ;" "$tmp/roles" A_ROOT B_LIST C_REPO
+    roles_are "without markers, the PROJECT_ names" "$tmp/example" PROJECT_EXTERNAL_DATA_ROOT PROJECT_RELATED_REPOS PROJECT_EXAMPLE_REPO
+    printf '%s\n' '# D=selftest=related-repos' '# E=  # path; selftest=external-data-rootx' > "$tmp/roles"
+    roles_are "a marker in a value or with a longer role name is not a declaration" "$tmp/roles" PROJECT_EXTERNAL_DATA_ROOT PROJECT_RELATED_REPOS PROJECT_EXAMPLE_REPO
+
     make_tests "$root" "$tmp"
+    renamed_tests "$root" "$tmp"
 
     if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL - $fails check(s) failed."; return 1; fi
     echo "RESULT: OK - check_env_local.sh self-test passed."
@@ -353,13 +391,87 @@ copy_tests() {
     else fail "no copy is left in TMPDIR"; find "$tmp/td" "$tmp/t d" -mindepth 1; fi
 }
 
+# rename_word <file> <old> <new>: replace <old> where it is a whole word.
+rename_word() {
+    local file="$1" old="$2" new="$3" line out
+    local re="^(.*[^A-Za-z0-9_]|)$old([^A-Za-z0-9_].*|)\$"
+    if [ -z "$old" ] || [ "$old" = "$new" ]; then return 0; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        out=""
+        while [[ $line =~ $re ]]; do
+            out="$new${BASH_REMATCH[2]}$out"
+            line="${BASH_REMATCH[1]}"
+        done
+        printf '%s\n' "$line$out"
+    done < "$file" > "$file.new" && mv "$file.new" "$file"
+}
+
+# renamed_copy <dir> <declare: yes|no> <data root> <repos list> <repo path>:
+# a copy of the project's Makefile, .env.local.example and scripts in <dir>,
+# with the three role variables renamed and every selftest= marker removed.
+# With yes, the renamed lines get markers again.
+renamed_copy() {
+    local dir="$1" declare="$2" i line
+    local -a roles=(external-data-root related-repos example-repo) news=("$3" "$4" "$5") olds=()
+    for i in 0 1 2; do olds+=("$(selftest_name "$root/.env.local.example" "${roles[$i]}")"); done
+    mkdir -p "$dir/scripts"
+    cp "$root/Makefile" "$dir/"
+    cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$dir/scripts/"
+    sed -e 's/;[[:blank:]]*selftest=[A-Za-z-]*//' -e 's/[[:blank:]]*#[[:blank:]]*selftest=[A-Za-z-]*//' \
+        "$root/.env.local.example" > "$dir/.env.local.example"
+    for i in 0 1 2; do
+        rename_word "$dir/Makefile" "${olds[$i]}" "${news[$i]}"
+        rename_word "$dir/.env.local.example" "${olds[$i]}" "${news[$i]}"
+    done
+    [ "$declare" = yes ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        for i in 0 1 2; do
+            if [[ $line =~ ^#?[[:blank:]]*${news[$i]}=(.*)$ ]]; then
+                if [[ ${BASH_REMATCH[1]} == *'#'* ]]; then line="$line; selftest=${roles[$i]}"
+                else line="$line  # selftest=${roles[$i]}"; fi
+            fi
+        done
+        printf '%s\n' "$line"
+    done < "$dir/.env.local.example" > "$dir/example.new" && mv "$dir/example.new" "$dir/.env.local.example"
+}
+
+# Variables renamed as an adopting project might: the make checks take each
+# role's name from its selftest= marker in .env.local.example.
+renamed_tests() {
+    local root="$1" tmp="$2" n
+    if ! command -v make >/dev/null 2>&1; then return 0; fi
+    echo "make, variables renamed in a copy of Makefile and .env.local.example:"
+    # renamed_fails <case> <declare> <names...>: run the make checks on a
+    # renamed copy in a subshell, and print how many failed.
+    renamed_fails() {
+        local case="$tmp/renamed-$1"; shift
+        renamed_copy "$case" "$@"
+        mkdir -p "$case.t"
+        (fails=0; make_tests "$case" "$case.t" > "$case.log" 2>&1; echo "$fails")
+    }
+    n="$(renamed_fails declared yes MYPROJ_DATA_ROOT MYPROJ_RELATED_REPOS MYPROJ_EXAMPLE_REPO)"
+    if [ "$n" = 0 ]; then ok "MYPROJ_ names with selftest= markers pass every make check"
+    else fail "MYPROJ_ names with selftest= markers pass every make check"; grep FAIL "$tmp/renamed-declared.log"; fi
+    n="$(renamed_fails undeclared no MYPROJ_DATA_ROOT MYPROJ_RELATED_REPOS MYPROJ_EXAMPLE_REPO)"
+    if [ "$n" -gt 0 ]; then ok "MYPROJ_ names without markers fail ($n checks), as the PROJECT_ names are not listed"
+    else fail "MYPROJ_ names without markers fail, as the PROJECT_ names are not listed"; fi
+    n="$(renamed_fails default no PROJECT_EXTERNAL_DATA_ROOT PROJECT_RELATED_REPOS PROJECT_EXAMPLE_REPO)"
+    if [ "$n" = 0 ]; then ok "PROJECT_ names without markers pass every make check"
+    else fail "PROJECT_ names without markers pass every make check"; grep FAIL "$tmp/renamed-default.log"; fi
+}
+
 # Run the real Makefile, in a throwaway copy, against hostile .env.local files.
 make_tests() {
-    local root="$1" tmp="$2" mk="$2/mk" dir
+    local root="$1" tmp="$2" mk="$2/mk" dir data repos repo
     if ! command -v make >/dev/null 2>&1; then
         echo "make: SKIP - make is not on PATH"
         return 0
     fi
+    # The project's names for the external data root, the related-repository
+    # list, and one related-repository path variable.
+    data="$(selftest_name "$root/.env.local.example" external-data-root)"
+    repos="$(selftest_name "$root/.env.local.example" related-repos)"
+    repo="$(selftest_name "$root/.env.local.example" example-repo)"
     mkdir -p "$mk/scripts"
     cp "$root/Makefile" "$root/.env.local.example" "$mk/"
     cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$mk/scripts/"
@@ -389,7 +501,7 @@ make_tests() {
         no_marker "$desc"
     }
 
-    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'):"
+    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
     out="$(mk help)"; rc=$?
     if [ "$rc" = 0 ]; then ok "make help without .env.local"; else fail "make help without .env.local"; echo "$out"; fi
     printf '# a comment\n\t# $(shell touch marker)\nLINT_SKIP=ruff\n' > "$mk/.env.local"
@@ -435,13 +547,13 @@ make_tests() {
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out" && [ ! -e "$tmp/elsewhere/marker" ]; then ok "make -f with a space in the Makefile's directory stops on a refused line"
     else fail "make -f with a space in the Makefile's directory stops on a refused line"; echo "        got (exit $rc): $out"; fi
-    printf 'PROJECT_EXTERNAL_DATA_ROOT=$(shell touch marker)\n' > "$mk/.env.local"
+    printf '%s=$(shell touch marker)\n' "$data" > "$mk/.env.local"
     stops "\$(shell ...) in a path value stops make setup-data" setup-data
 
     # A directory whose name would run code if a recipe quoted it badly.
     dir="$tmp/data/it's a (test) \`touch marker\`; touch marker; \"q\" & 日本語"
     mkdir -p "$dir"
-    printf 'PROJECT_EXTERNAL_DATA_ROOT=%s\nPROJECT_EXAMPLE_REPO=%s\nPROJECT_RELATED_REPOS=ex:PROJECT_EXAMPLE_REPO\n' "$dir" "$dir" > "$mk/.env.local"
+    printf '%s=%s\n%s=%s\n%s=ex:%s\n' "$data" "$dir" "$repo" "$dir" "$repos" "$repo" > "$mk/.env.local"
     out="$(mk setup-data)"; rc=$?
     if [ "$rc" = 0 ] && [ "$(readlink "$mk/_data")" = "$dir" ]; then ok "make setup-data links _data to a hostile path"
     else fail "make setup-data links _data to a hostile path"; echo "        got (exit $rc): $out"; fi
@@ -471,8 +583,8 @@ make_tests() {
 
     # IMAGES built from a hostile root, as docs/issue-comments.md shows: the
     # file is quoted as one word, so nothing runs and the script gets the path.
-    printf 'PROJECT_EXTERNAL_DATA_ROOT=%s\n' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
-    out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" 'IMAGES=$(PROJECT_EXTERNAL_DATA_ROOT)/a.png b.png')"; rc=$?
+    printf '%s=%s\n' "$data" "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
+    out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" "IMAGES=\$($data)/a.png b.png")"; rc=$?
     if [ "$rc" = 0 ] && [ "$out" = "$(printf '[r'"'"'1]\n[%s/a.png]\n[b.png]' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'")" ]; then ok "make post-image-assets passes each IMAGES file as one quoted word"
     else fail "make post-image-assets passes each IMAGES file as one quoted word"; echo "        got (exit $rc): $out"; fi
     no_marker "make post-image-assets"
