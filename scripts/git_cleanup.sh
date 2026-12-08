@@ -460,8 +460,16 @@ job_using() {
 # line in job_cache/procs. Without /proc (macOS), proc_state is none. When the
 # listing does not include this script's own process, it is not trusted and
 # proc_state is failed.
+#
+# Every call scans all of them: --execute calls this right before each
+# deletion, and a scan skipped could miss a process started since the last
+# one. To keep a scan cheap, it starts no process per process listed: one
+# find reads every working directory (-printf %l), and each command line is
+# read with the shell's own read. A working directory find did not give, as
+# with a find without -printf, is read with readlink, as before.
 refresh_procs() {
-    local p pids cwd cmd out="$job_cache/procs"
+    local p pids cwd cmd a n rec out="$job_cache/procs"
+    local -a cwd_paths=() cwd_of=()
     proc_state=ok proc_fail_why=""
     : > "$out"
     if [ ! -d "$proc_root" ]; then proc_state=none; return 0; fi
@@ -470,14 +478,28 @@ refresh_procs() {
         proc_state=failed proc_fail_why="listing $proc_root did not show this script's own process"
         return 0
     fi
+    while IFS= read -r p; do cwd_paths+=("$p/cwd"); done <<<"$pids"
+    # "<proc_root>/<pid>/cwd<TAB><target>", NUL-terminated, in any order;
+    # find fails for a process that ended, and its line is missing.
+    while IFS= read -r -d '' rec; do
+        rec="${rec#"$proc_root"/}" n="${rec%%/*}"
+        case "$n" in ''|0*|*[!0-9]*) continue ;; esac
+        cwd_of[n]="${rec#*/cwd$'\t'}"
+    done < <(find "${cwd_paths[@]}" -maxdepth 0 -printf '%p\t%l\0' 2>/dev/null || true)
     while IFS= read -r p; do
         [ "$p" = "$proc_root/$$" ] && continue
+        n="${p##*/}"
+        case "$n" in ''|0*|*[!0-9]*) cwd="" ;; *) cwd="${cwd_of[n]:-}" ;; esac
         # An unreadable cwd (a process that ended, or one such as ssh that
         # the kernel hides) still leaves its command line to check.
-        cwd="$(readlink "$p/cwd" 2>/dev/null)" || cwd=""
-        cmd="$(tr '\0\t\n' '   ' < "$p/cmdline" 2>/dev/null)" || cmd=""
+        if [ -z "$cwd" ]; then cwd="$(readlink "$p/cwd" 2>/dev/null)" || cwd=""; fi
+        # The arguments, NUL-separated, joined with spaces; a tab or newline
+        # in one becomes a space, so that each process stays on one line.
+        cmd="" a=""
+        { while IFS= read -r -d '' a; do cmd="$cmd${a//[$'\t\n']/ } "; done
+          cmd="$cmd${a//[$'\t\n']/ }"; } 2>/dev/null < "$p/cmdline" || cmd=""
         [ -n "$cwd$cmd" ] || continue   # ended
-        printf '%s\t%s\t%s\n' "${p##*/}" "$cwd" "$cmd" >> "$out"
+        printf '%s\t%s\t%s\n' "$n" "$cwd" "$cmd" >> "$out"
     done <<<"$pids"
 }
 
@@ -1301,12 +1323,30 @@ EOF
             sleep 0.1
         done
         out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
+        # The same with a find that has no -printf (as busybox find), so
+        # each working directory is read with readlink instead.
+        mkdir -p "$tmp/bin-find"
+        {
+            printf '#!/bin/sh\nreal='\''%s'\''\n' "$(command -v find)"
+            cat <<'EOF'
+for a in "$@"; do
+    if [ "$a" = -printf ]; then echo "find: unknown predicate -printf" >&2; exit 1; fi
+done
+exec "$real" "$@"
+EOF
+        } > "$tmp/bin-find/find"
+        chmod +x "$tmp/bin-find/find"
+        local out_nofind
+        out_nofind="$(PATH="$tmp/bin-find:$PATH" bash "$script" --no-gh "$tmp/work" 2>&1)"
         kill "$p1" "$p2" 2>/dev/null || true
         wait "$p1" "$p2" 2>/dev/null || true
         expect "processes are counted" '^  processes: [0-9]+ of your processes on '
         expect "worktree a process works in is kept" "KEEP    .*/wt-proc  .*in use by process $p1 \\(sleep, working directory\\)$"
         expect "worktree a command line names is kept" "KEEP    .*/wt-pcmd  .*in use by process $p2 \\(sh, command line\\)$"
         expect "an unused worktree is deleted" 'DELETE  .*/wt-old  \[\(detached\)\] clean, all commits in origin/main$'
+        out="$out_nofind"
+        expect "without find -printf, worktree a process works in is kept" "KEEP    .*/wt-proc  .*in use by process $p1 \\(sleep, working directory\\)$"
+        expect "without find -printf, worktree a command line names is kept" "KEEP    .*/wt-pcmd  .*in use by process $p2 \\(sh, command line\\)$"
     else
         echo "  SKIP  no /proc here; the process check is not tested"
     fi
