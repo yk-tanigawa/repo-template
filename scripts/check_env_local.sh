@@ -366,7 +366,7 @@ make_tests() {
     # Stands in for post_image_assets.sh: prints each argument in brackets.
     printf '#!/bin/sh\nfor a; do printf "[%%s]\\n" "$a"; done\n' > "$mk/scripts/echo_args.sh"
     # Shows whether a variable reached make and the recipe's environment.
-    printf '\nenv-probe:\n\t@echo "origin=$(origin MYPROJ_NEW_ROOT) env=$${MYPROJ_NEW_ROOT-unset} lint=$(LINT_SKIP)"\n' >> "$mk/Makefile"
+    printf '\nenv-probe:\n\t@echo "origin=$(origin SELFTEST_UNLISTED_ROOT) env=$${SELFTEST_UNLISTED_ROOT-unset} lint=$(LINT_SKIP)"\n' >> "$mk/Makefile"
     # make's TMPDIR, where the copy without unlisted lines is written.
     mkdir -p "$tmp/mktmp"
 
@@ -374,7 +374,7 @@ make_tests() {
     mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
     # unlisted <description> <output> <rc>: make warned about line 2 and went on.
     unlisted() {
-        if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (MYPROJ_NEW_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
+        if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
             && grep -q 'origin=undefined env=unset lint=ruff' <<<"$2"; then ok "$1"
         else fail "$1"; echo "        got (exit $3): $2"; fi
     }
@@ -403,16 +403,16 @@ make_tests() {
     printf 'LINT_SKIP=`touch marker`\n' > "$mk/.env.local"
     stops "a backtick in LINT_SKIP stops make help" help
     stops "a backtick in LINT_SKIP stops make -n lint" -n lint
-    printf 'MYPROJ_NEW_ROOT=$(shell touch marker)\n' > "$mk/.env.local"
+    printf 'SELFTEST_UNLISTED_ROOT=$(shell touch marker)\n' > "$mk/.env.local"
     stops "\$(shell ...) in an unlisted name's value stops make help" help
 
     echo "make, unlisted names:"
-    printf 'LINT_SKIP=ruff\nMYPROJ_NEW_ROOT=/SECRET/My Box (1) `touch marker`; & x\n' > "$mk/.env.local"
+    printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET/My Box (1) `touch marker`; & x\n' > "$mk/.env.local"
     out="$(mk env-probe)"; rc=$?
     unlisted "make warns with the line and name, keeps listed settings, and leaves the unlisted one out" "$out" "$rc"
     no_marker "an unlisted name"
     out="$(mk -n env-probe)"; rc=$?
-    if [ "$rc" = 0 ] && grep -q 'warning: .*line 2 (MYPROJ_NEW_ROOT)' <<<"$out" && ! grep -q SECRET <<<"$out" \
+    if [ "$rc" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$out" && ! grep -q SECRET <<<"$out" \
         && grep -q 'origin=undefined .* lint=ruff' <<<"$out"; then ok "make -n warns too and leaves the name out"
     else fail "make -n warns too and leaves the name out"; echo "        got (exit $rc): $out"; fi
     if [ -z "$(find "$tmp/mktmp" -name 'env_local.*')" ]; then ok "no copy is left in make's TMPDIR"
@@ -428,7 +428,7 @@ make_tests() {
     mkdir -p "$tmp/m k/scripts" "$tmp/elsewhere"
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/m k/"
     cp "$mk/scripts/check_env_local.sh" "$tmp/m k/scripts/"
-    printf 'LINT_SKIP=ruff\nMYPROJ_NEW_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
+    printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory checks the current directory's .env.local" "$out" "$rc"
     printf 'X := $(shell touch marker)\n' > "$tmp/elsewhere/.env.local"
