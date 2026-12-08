@@ -109,6 +109,8 @@ Use project-appropriate package managers and document the choice. Common example
 
 For example, a newer tool may improve speed or lockfile behavior, while an older or more common tool may have better compatibility with institutional systems, deployment platforms, or collaborators' machines. Choose based on the project's use cases rather than tool popularity alone.
 
+The template's pytest starter needs `pytest`, and `pytest-xdist` for parallel runs. When the project uses it, list both in the project's dependency file, such as `requirements.txt`, `environment.yml`, or `pyproject.toml`, and install them with `make install`. See "Keeping the Test Suite Fast" in `docs/testing-guide.md`.
+
 Prefer encoding setup in `make setup` or `make install` once the commands are known. If a tool must be installed outside the repository, document the command, version expectation, and verification step here or in a project-specific setup doc.
 
 Before installing new software or packages, confirm that the dependency is needed, fits the project conventions, and will not conflict with the user's local setup. If network access, system-level installation, or writes outside the repository are required, ask for approval through the normal permission flow.
@@ -166,6 +168,8 @@ Recommended targets:
 | Start local preview or development server | `make dev` |
 | Build or render the project | `make build` |
 | Run tests | `make test` |
+| Routine pytest run, slow tests skipped | `make pytest` |
+| Full pytest run | `make pytest-all` |
 | Run lint checks | `make lint` |
 | Apply formatting | `make format` |
 | Remove generated artifacts | `make clean` |
@@ -187,6 +191,8 @@ Document the underlying commands here after adoption.
 | `make dev` | `[dev command]` | `[preview URL or behavior]` |
 | `make build` | `[build command]` | `[output location]` |
 | `make test` | `[test command]` | `[test scope]` |
+| `make pytest` | `scripts/run_pytest.sh $(PYTEST_ARGS)`: `<python> -m pytest -m "not slow" -n $(PYTEST_WORKERS) --dist loadfile` | `<python>` is `PROJECT_PYTHON`, or `python3`. Without `pytest-xdist`, runs in one process. Prints `SKIP` and passes when pytest is not installed or collects no tests. `make test` runs it. See "Keeping the Test Suite Fast" in `docs/testing-guide.md` |
+| `make pytest-all` | `scripts/run_pytest.sh --all $(PYTEST_ARGS)` | As `make pytest`, without `-m "not slow"`. Run before a merge or release |
 | `make lint` | `scripts/lint.sh`: `shellcheck -x -S warning` on tracked shell scripts, and `ruff check` on tracked Python files with the rules pinned in `ruff.toml` | See [Lint](#lint). `make test` runs it |
 | `make format` | `[format command]` | `[what it changes]` |
 | `make git-cleanup` | `scripts/git_cleanup.sh $(GIT_CLEANUP_ARGS)` | Dry run by default. Worktrees a batch job or process uses, or that changed in the last hour, are kept. It also lists leftover directories under `.claude/worktrees/` that are no longer worktrees, as DELETE when git holds all their content. `GIT_CLEANUP_ARGS=--execute` deletes the local worktrees, leftover directories and branches it marks DELETE, and the dry run ends by printing that command. `GIT_CLEANUP_ARGS='--base origin/master'` compares with a base other than `origin/main`. See [Git Housekeeping](#git-housekeeping) |
@@ -196,6 +202,7 @@ Document the underlying commands here after adoption.
 | `make check-lint` | `scripts/lint.sh --self-test` | Fixture test on a throwaway repository: which files are checked, a finding from each tool, and both ways of skipping. Checks that need a missing tool are not run, and the test says so. `make test` runs it |
 | `make check-ssot` | `scripts/ssot_check.py --test`, then `scripts/ssot_check.py $(SSOT_CHECK_ARGS)` | Self-test on synthetic fixtures (including a skill bullet that restates a doc rule, its pointer version, a broken section pointer, and a memory note that restates a rule), then the single-source-of-truth checks configured in `ssot.toml`. `SSOT_CHECK_ARGS=--all` also lists the review-only findings; `SSOT_MEMORY_DIR=<path>` adds an agent memory directory. See "The Single-Source-of-Truth Check" in `docs/agent-instructions.md`. `make test` runs it |
 | `make check-worktree-setup` | `scripts/worktree_setup.sh --self-test` | Fixture test on a throwaway repository with two linked worktrees: the copy is made from a subdirectory and matches the main worktree's file, its contents are not printed, an existing `.env.local` is not overwritten, the main worktree has nothing to copy, a main worktree without `.env.local` is reported, and the `--hint` output. `make test` runs it |
+| `make check-pytest` | `scripts/run_pytest.sh --self-test` | Stub interpreters cover the routine and full arguments, xdist present and missing, `PYTEST_WORKERS` values, extra arguments, a missing pytest, a missing `python3`, a missing `PROJECT_PYTHON`, and pytest exit codes 1, 2 and 5. When the interpreter has pytest, a real run of `tests/conftest.py` and `pytest.ini` on a throwaway project checks the `slow` marker, the thread variables, and, with `pytest-xdist`, two workers; otherwise it says it skipped them. `make test` runs it |
 | `make check-env-local` | `scripts/check_env_local.sh --self-test` | Fixture test of the `.env.local` check that runs before every target: each refused form with line numbers and no values printed, NUL and carriage return, reserved and unlisted names, both value classes, `.env.local.example` against itself, and a throwaway copy of `Makefile` where hostile `.env.local` files stop `make help` and `make -n`, hostile path values reach `setup-data`, `setup-related-repos` and `lint` without running code, and a missing or broken check script stops the run. See [The .env.local Format](#the-envlocal-format). `make test` runs it |
 
 If an agent discovers a command that should be reused, it should add or update a `Makefile` target rather than relying on a one-off shell command in future work.
@@ -263,7 +270,7 @@ Prefer adding a small deterministic script and exposing it through `make` over r
 
 ## Testing Workflow
 
-For coding projects, `make test` should run the primary automated test suite. Tests should cover expected behavior with positive controls, failure behavior with negative controls, and edge cases that are easy to break.
+For coding projects, `make test` should run the primary automated test suite. In the template, `make test` runs the script self-tests and `make pytest`, the routine pytest run; `make pytest-all` is the full run. Tests should cover expected behavior with positive controls, failure behavior with negative controls, and edge cases that are easy to break.
 
 Prefer adding or updating tests before implementation when practical. If the project has little or no test coverage, work with the human maintainer to identify the smallest meaningful testing scenario and document it in `docs/testing.md` or another focused project-specific doc.
 

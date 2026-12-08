@@ -66,6 +66,7 @@ make install
 make dev
 make build
 make test
+make pytest
 make lint
 make format
 make clean
@@ -96,7 +97,8 @@ Update this list to match the project. Keep the top-level documentation stable a
 - `README.md`: project overview, workflow, and high-level layout
 - `Makefile`: stable command interface for humans and agents
 - `docs/`: maintainer notes and durable conventions
-- `scripts/`: helper scripts exposed through `Makefile` targets, such as `scripts/git_cleanup.sh` for `make git-cleanup`, `scripts/post_image_assets.sh` for `make post-image-assets`, `scripts/lint.sh` for `make lint`, and `scripts/worktree_setup.sh` for `make worktree-setup`
+- `scripts/`: helper scripts exposed through `Makefile` targets, such as `scripts/git_cleanup.sh` for `make git-cleanup`, `scripts/post_image_assets.sh` for `make post-image-assets`, `scripts/lint.sh` for `make lint`, `scripts/run_pytest.sh` for `make pytest`, and `scripts/worktree_setup.sh` for `make worktree-setup`
+- `tests/`: pytest suite and `tests/conftest.py`; `make pytest` runs it
 - `.claude/skills/`: Claude Code skills that order the steps of a documented procedure; the rules stay in `docs/`
 - `agent-feedback/`: optional tracked notes from agents about repository friction, reviewed in batches; see `agent-feedback/README.md`
 - `_inbox/`: short-lived local intake area for unsorted files; contents are ignored except `_inbox/README.md`
@@ -106,6 +108,7 @@ Update this list to match the project. Keep the top-level documentation stable a
 - `TEMPLATE_SOURCE.md`: record of the template version used to initialize or refresh the project
 - `.env.local.example`: documented machine-specific configuration variables
 - `ruff.toml`: ruff rules used by `make lint`
+- `pytest.ini`: pytest settings used by `make pytest`
 - `ssot.toml`: settings for `make check-ssot`, the single-source-of-truth check
 - `.gitignore`: local config, dependencies, and generated artifacts
 
