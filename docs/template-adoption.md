@@ -61,6 +61,8 @@ Apply relevant changes to the downstream project with normal review.
 
 Some template scripts are meant to be byte-identical in every adopting project, such as `scripts/ssot_check.py`. Copy them unchanged and keep each project's behavior in its configuration file, such as `ssot.toml`: which paths to scan, limits, thresholds, and which checks fail the run. Catching up is then a plain copy of the script plus a review of any new configuration keys, and a local fix that belongs in the script goes back to the template first. Record the configuration choices under "Local Adaptations" in `TEMPLATE_SOURCE.md`.
 
+`scripts/check_env_local.sh` is one of these scripts, and its configuration lives in `.env.local.example`. Its self-test runs `Makefile` with three variables: the external data root, the related-repository list, and one related-repository path. A project that renames them, such as `PROJECT_EXTERNAL_DATA_ROOT` to `MYPROJ_DATA_ROOT`, keeps the `selftest=` marker in the comment of each renamed line in `.env.local.example`, such as `# MYPROJ_DATA_ROOT=  # path to the data root; selftest=external-data-root`. Without a marker the self-test uses the template's `PROJECT_` name, and its make checks fail for a renamed variable. See "Self-test roles" in "The .env.local Format" in `docs/local-development.md`.
+
 ## Renamed and Removed Files
 
 A diff can make a renamed file look like a deletion plus a new file. This list records every template file that was renamed or removed, newest first, so a downstream project can carry its own copy forward instead of dropping it. Add an entry whenever the template renames or removes a file, and update the references in the same change.
