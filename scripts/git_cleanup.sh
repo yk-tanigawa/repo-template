@@ -189,7 +189,7 @@ jobs_failed() { job_query_failed=1 job_fail_why="$1" job_list_ok=0; }
 # the list is the same as last time, nothing else is read. On a failed or
 # unexpected answer, set job_query_failed (with job_fail_why).
 refresh_jobs() {
-    local id ids f wd cmd bad line wdir n a arr key name k prev groups err="$job_cache/sched.err"
+    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups err="$job_cache/sched.err"
     job_query_failed=0 job_fail_why=""
     case "$sched" in
         slurm)
@@ -205,7 +205,8 @@ refresh_jobs() {
             if [ -n "$bad" ]; then
                 jobs_failed "squeue printed a line that is not a job: $(head -n 1 <<<"$bad")"; return 0
             fi
-            if [ "$job_list_ok" = 1 ] && [ "$ids" = "$job_list_prev" ]; then
+            raw="$ids"
+            if [ "$job_list_ok" = 1 ] && [ "$raw" = "$job_list_prev" ]; then
                 debug "job list unchanged since the last check; nothing read again"; return 0
             fi
             job_list_ok=0 job_ids="" job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0
@@ -279,7 +280,8 @@ refresh_jobs() {
                     *) jobs_failed "qstat -u printed something that is not a job list: $(head -n 1 <<<"$ids")"; return 0 ;;
                 esac
             fi
-            if [ "$job_list_ok" = 1 ] && [ "$ids" = "$job_list_prev" ]; then
+            raw="$ids"
+            if [ "$job_list_ok" = 1 ] && [ "$raw" = "$job_list_prev" ]; then
                 debug "job list unchanged since the last check; nothing read again"; return 0
             fi
             job_list_ok=0 job_ids="" job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0
@@ -312,7 +314,7 @@ refresh_jobs() {
         *) return 0 ;;
     esac
     build_job_table
-    job_list_prev="$ids" job_list_ok=1
+    job_list_prev="$raw" job_list_ok=1
 }
 
 # Write the table job_using looks a worktree up in: job_cache/table.r has one
@@ -1454,6 +1456,16 @@ EOF
         if [ -d "$tmp/$w" ]; then echo "  ok    $w kept"; else echo "  FAIL  $w should be kept"; fails=$((fails + 1)); fi
     done
     if [ -d "$tmp/wt-arr-free" ]; then echo "  FAIL  wt-arr-free should be removed"; fails=$((fails + 1)); else echo "  ok    wt-arr-free removed"; fi
+
+    echo "in use: stub Grid Engine, --execute (the wt-arr worktrees are no longer in use):"
+    out="$(PATH="$tmp/bin-sge:$PATH" GIT_CLEANUP_SCHEDULER=sge GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect "worktrees are removed" 'removed worktree .*/wt-arr-solo$'
+    expect "an unchanged qstat list is not read again" '^debug: job list unchanged since the last check; nothing read again$'
+    if [ "$(grep -c '^debug: reading the job text of ' <<<"$out")" = 3 ]; then
+        echo "  ok    qstat -j asked once for each job (two jobs and one that ended)"
+    else
+        echo "  FAIL  expected 3 qstat -j reads, got: $(grep -c '^debug: reading the job text of ' <<<"$out")"; fails=$((fails + 1))
+    fi
 
     # A stub git in front of the real one. For a worktree named wt-fail-*,
     # `git worktree remove` unregisters and deletes it, puts its files and a
