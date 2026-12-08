@@ -154,7 +154,7 @@ If a placeholder requires a decision, document the question in `docs/project-spe
 
 ## Pull Request Descriptions
 
-A pull request description is not discoverable once the pull request merges, so every major topic in it is also documented in a tracked file. Write the body as a map from each topic to the file that holds it. Before opening the pull request, check each substantive claim in the body against a tracked file, and when the documentation is missing, add it first.
+A pull request description is hard to find once the pull request merges, so every major topic in it is also documented in a tracked file. Write the body as a map from each topic to the file that holds it. Before opening the pull request, check each substantive claim in the body against a tracked file, and when the documentation is missing, add it first.
 
 ## Check Before Publishing
 

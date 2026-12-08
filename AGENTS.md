@@ -55,14 +55,14 @@ When resuming work in this repository:
 ## Docs Map
 
 - `docs/writing-guide.md`: general prose, structure, links, paths, references involving a private repository, placeholders, and documentation checks.
-- `docs/issue-comments.md`: issue bodies, progress comments, status words, next-action ownership, updating the issue when its pull request merges, replies to review comments, and posting images on issues and pull requests.
+- `docs/issue-comments.md`: issue bodies, progress comments, status words, next-action ownership, design issues and decisions, updating the issue when its pull request merges, review findings, replies to review comments, reports to other repositories, and posting images on issues and pull requests.
 - `docs/public-release.md`: checklist for making a private repository public by publishing a history-free snapshot.
 - `docs/integrity.md`: accurate claims and honest reports of work for every project, plus source hierarchy and citation checks for scientific or scholarly content.
 - `docs/testing-guide.md`: test-driven development principles, test scenarios, `make test`, and minimum build checks.
 - `docs/privacy-guide.md`: individual-level data protection, data minimization, and personal-information handling.
 - `docs/automation-guide.md`: repeated work, scripts, `make` targets, pipelines, and consistency improvements.
 - `docs/agent-instructions.md`: maintaining clear, specific, non-conflicting `AGENTS.md`, `CLAUDE.md`, and nested instruction files, one canonical home for each instruction, and the `make check-ssot` check.
-- `docs/manager-agent.md`: the main agent as a manager of background subagents: delegating substantial editing, staffing each task by the capabilities it needs, subagent prompts, deliverables and checks, review in proportion to risk, outward-facing actions, and pausing and resuming with tasks files and handoffs under `.claude/handoffs/`.
+- `docs/manager-agent.md`: the main agent as a manager of background subagents: delegating substantial editing, dependency waits, how many agents to run at once, staffing each task by the capabilities it needs, subagent prompts, deliverables and checks, review in proportion to risk, outward-facing actions, and pausing and resuming with tasks files and handoffs under `.claude/handoffs/`.
 - `docs/template-adoption.md`: recording the source template version and catching up with upstream template changes.
 - `docs/local-development.md`: `Makefile` targets, environment setup, preview commands, build commands, and validation checklist.
 - `docs/repository-layout.md`: top-level files, path conventions, generated artifacts, and how to document project-specific layout.
