@@ -81,7 +81,7 @@ make worktree-setup
 
 Name the worktree's branch `<github-user>/<topic>`, such as `octocat/lint-target`, so collaborators can see whose branch it is. Where a tool creates the branch, give it that name if the tool allows it.
 
-`make setup` prints a hint to run `make worktree-setup` when it runs in a linked worktree without `.env.local`. Agents working in a worktree run `make worktree-setup` before any target that needs local configuration. Projects that add a validation target depending on `.env.local`, such as `make check`, can print the same hint with `scripts/worktree_setup.sh --hint`.
+`make setup` prints a hint to run `make worktree-setup` when it runs in a linked worktree without `.env.local`. Agents working in a worktree run `make worktree-setup` before any target that needs local configuration. The copy includes `SSOT_MEMORY_DIR`; for how a subagent runs `make test` with it, see "Agent memory" in `docs/agent-instructions.md`. Projects that add a validation target depending on `.env.local`, such as `make check`, can print the same hint with `scripts/worktree_setup.sh --hint`.
 
 ## Claude Code Configuration
 
