@@ -57,6 +57,7 @@ path_marker_re='^[^#]*#[[:blank:]]*path([^A-Za-z0-9_]|$)'
 nonpath_re='^[A-Za-z0-9 _./:@%+,=~#-]*$'
 copy_path_re='^/[A-Za-z0-9_./-]+$'
 selftest_re='#(.*[;[:blank:]])?selftest=([A-Za-z-]+)([;[:blank:]]|$)'
+selftest_any_re='(.)selftest=([^;[:blank:]]*)(.*)$'
 control_re='[[:cntrl:]]'
 newline=$'\n'
 
@@ -217,6 +218,28 @@ selftest_name() {
     esac
 }
 
+# selftest_marker_problems <example>: each selftest= marker in a trailing
+# comment of <example> that does not declare a known role, as
+# "line N (selftest=VALUE)", joined with "; ". selftest_name skips such a
+# marker, so the role would quietly keep its PROJECT_ name.
+selftest_marker_problems() {
+    local line n=0 rest before role out=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [[ $line =~ $example_re ]] || continue
+        [[ ${BASH_REMATCH[2]} == *'#'* ]] || continue
+        rest="#${BASH_REMATCH[2]#*#}"
+        while [[ $rest =~ $selftest_any_re ]]; do
+            before="${BASH_REMATCH[1]}" role="${BASH_REMATCH[2]}" rest="${BASH_REMATCH[3]}"
+            case "$before" in '#'|';'|' '|$'\t')
+                case "$role" in external-data-root|related-repos|example-repo) continue ;; esac
+            esac
+            out="$out${out:+; }line $n (selftest=$role)"
+        done
+    done < "$1"
+    echo "$out"
+}
+
 self_test() {
     local script root tmp out rc fails=0 hostile
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -355,6 +378,17 @@ EOF
     roles_are "without markers, the PROJECT_ names" "$tmp/example" PROJECT_EXTERNAL_DATA_ROOT PROJECT_RELATED_REPOS PROJECT_EXAMPLE_REPO
     printf '%s\n' '# D=selftest=related-repos' '# E=  # path; selftest=external-data-rootx' > "$tmp/roles"
     roles_are "a marker in a value or with a longer role name is not a declaration" "$tmp/roles" PROJECT_EXTERNAL_DATA_ROOT PROJECT_RELATED_REPOS PROJECT_EXAMPLE_REPO
+    # A selftest= marker that does not declare a known role is reported.
+    printf '%s\n' '# A_ROOT=  # path; selftest=external-data-root' '# B=  # path; selftest=example_repo' \
+        '# C=  # selftest=exmaple-repo' '# D=  # path,selftest=related-repos' '# E=selftest=x' \
+        '# F=  # path; selftest=related-repos; selftest=' > "$tmp/roles"
+    out="$(selftest_marker_problems "$tmp/roles" 2>&1)"; rc=$?
+    if [ "$rc" = 0 ] && [ "$out" = "line 2 (selftest=example_repo); line 3 (selftest=exmaple-repo); line 4 (selftest=related-repos); line 6 (selftest=)" ]; then
+        ok "a misspelled role, a role with _, a marker not after # ; or a blank, and an empty role are reported"
+    else fail "a misspelled role, a role with _, a marker not after # ; or a blank, and an empty role are reported"; echo "        got: $out"; fi
+    out="$(selftest_marker_problems "$root/.env.local.example" 2>&1)"; rc=$?
+    if [ "$rc" = 0 ] && [ -z "$out" ]; then ok "every selftest= marker in .env.local.example names a known role"
+    else fail "every selftest= marker in .env.local.example names a known role: $out (known roles: external-data-root, related-repos, example-repo)"; fi
 
     make_tests "$root" "$tmp"
     renamed_tests "$root" "$tmp"
