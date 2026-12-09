@@ -490,72 +490,40 @@ renamed_copy() {
 }
 
 # Variables renamed as an adopting project might: the make checks take each
-# role's name from its selftest= marker in .env.local.example.
+# role's name from its selftest= marker in .env.local.example. Only the checks
+# that use the role variables run on the renamed copies.
 renamed_tests() {
-    local root="$1" tmp="$2" n
+    local root="$1" tmp="$2" n log want
     if ! command -v make >/dev/null 2>&1; then return 0; fi
     echo "make, variables renamed in a copy of Makefile and .env.local.example:"
-    # renamed_fails <case> <declare> <names...>: run the make checks on a
+    # renamed_fails <case> <declare> <names...>: run the role checks on a
     # renamed copy in a subshell, and print how many failed.
     renamed_fails() {
         local case="$tmp/renamed-$1"; shift
         renamed_copy "$case" "$@"
         mkdir -p "$case.t"
-        (fails=0; make_tests "$case" "$case.t" > "$case.log" 2>&1; echo "$fails")
+        (fails=0; make_tests "$case" "$case.t" roles > "$case.log" 2>&1; echo "$fails")
     }
     n="$(renamed_fails declared yes MYPROJ_DATA_ROOT MYPROJ_RELATED_REPOS MYPROJ_EXAMPLE_REPO)"
-    if [ "$n" = 0 ]; then ok "MYPROJ_ names with selftest= markers pass every make check"
-    else fail "MYPROJ_ names with selftest= markers pass every make check"; grep FAIL "$tmp/renamed-declared.log"; fi
+    if [ "$n" = 0 ] && grep -q 'ok    make setup-data links _data' "$tmp/renamed-declared.log"; then ok "MYPROJ_ names with selftest= markers pass the role checks"
+    else fail "MYPROJ_ names with selftest= markers pass the role checks"; cat "$tmp/renamed-declared.log"; fi
+    # Without markers the checks set the PROJECT_ names, which the renamed
+    # example does not list: make leaves them out, so nothing is linked.
     n="$(renamed_fails undeclared no MYPROJ_DATA_ROOT MYPROJ_RELATED_REPOS MYPROJ_EXAMPLE_REPO)"
-    if [ "$n" -gt 0 ]; then ok "MYPROJ_ names without markers fail ($n checks), as the PROJECT_ names are not listed"
-    else fail "MYPROJ_ names without markers fail, as the PROJECT_ names are not listed"; fi
+    log="$tmp/renamed-undeclared.log"
+    want="FAIL  make setup-data links _data to a hostile path${newline}FAIL  make setup-related-repos links _repos/ex to a hostile path${newline}FAIL  make post-image-assets passes each IMAGES file as one quoted word"
+    if [ "$(grep -o 'FAIL  .*' "$log")" = "$want" ] && grep -q 'warning: .*line 1 (PROJECT_EXTERNAL_DATA_ROOT); line 2 (PROJECT_EXAMPLE_REPO); line 3 (PROJECT_RELATED_REPOS)' "$log"; then
+        ok "MYPROJ_ names without markers: exactly the setup-data, setup-related-repos and post-image-assets checks fail, as the PROJECT_ names are left out"
+    else fail "MYPROJ_ names without markers: exactly the setup-data, setup-related-repos and post-image-assets checks fail, as the PROJECT_ names are left out"; cat "$log"; fi
     n="$(renamed_fails default no PROJECT_EXTERNAL_DATA_ROOT PROJECT_RELATED_REPOS PROJECT_EXAMPLE_REPO)"
-    if [ "$n" = 0 ]; then ok "PROJECT_ names without markers pass every make check"
-    else fail "PROJECT_ names without markers pass every make check"; grep FAIL "$tmp/renamed-default.log"; fi
+    if [ "$n" = 0 ] && grep -q 'ok    make setup-data links _data' "$tmp/renamed-default.log"; then ok "PROJECT_ names without markers pass the role checks"
+    else fail "PROJECT_ names without markers pass the role checks"; cat "$tmp/renamed-default.log"; fi
 }
 
 # Run the real Makefile, in a throwaway copy, against hostile .env.local files.
-make_tests() {
-    local root="$1" tmp="$2" mk="$2/mk" dir data repos repo
-    if ! command -v make >/dev/null 2>&1; then
-        echo "make: SKIP - make is not on PATH"
-        return 0
-    fi
-    # The project's names for the external data root, the related-repository
-    # list, and one related-repository path variable.
-    data="$(selftest_name "$root/.env.local.example" external-data-root)"
-    repos="$(selftest_name "$root/.env.local.example" related-repos)"
-    repo="$(selftest_name "$root/.env.local.example" example-repo)"
-    mkdir -p "$mk/scripts"
-    cp "$root/Makefile" "$root/.env.local.example" "$mk/"
-    cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$mk/scripts/"
-    # Stands in for post_image_assets.sh: prints each argument in brackets.
-    printf '#!/bin/sh\nfor a; do printf "[%%s]\\n" "$a"; done\n' > "$mk/scripts/echo_args.sh"
-    # Shows whether a variable reached make and the recipe's environment.
-    printf '\nenv-probe:\n\t@echo "origin=$(origin SELFTEST_UNLISTED_ROOT) env=$${SELFTEST_UNLISTED_ROOT-unset} lint=$(LINT_SKIP)"\n' >> "$mk/Makefile"
-    # make's TMPDIR, where the copy without unlisted lines is written.
-    mkdir -p "$tmp/mktmp"
-
-    # A clean environment, so the outer make's variables do not leak in.
-    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
-    # unlisted <description> <output> <rc>: make warned about line 2 and went on.
-    unlisted() {
-        if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
-            && grep -q 'origin=undefined env=unset lint=ruff' <<<"$2"; then ok "$1"
-        else fail "$1"; echo "        got (exit $3): $2"; fi
-    }
-    no_marker() {
-        if [ -e "$mk/marker" ]; then fail "$1: code ran"; rm -f "$mk/marker"; else ok "$1: no code ran"; fi
-    }
-    stops() {  # stops <description> <make args...>
-        local desc="$1"; shift
-        out="$(mk "$@")"; rc=$?
-        if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out"; then ok "$desc"
-        else fail "$desc"; echo "        got (exit $rc): $out"; fi
-        no_marker "$desc"
-    }
-
-    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
+# guard_make_tests: the make checks of the guard itself, which do not use the
+# role variables. make_tests calls it, with its helpers and variables.
+guard_make_tests() {
     out="$(mk help)"; rc=$?
     if [ "$rc" = 0 ]; then ok "make help without .env.local"; else fail "make help without .env.local"; echo "$out"; fi
     printf '# a comment\n\t# $(shell touch marker)\nLINT_SKIP=ruff\n' > "$mk/.env.local"
@@ -614,6 +582,53 @@ make_tests() {
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out" && [ ! -e "$tmp/elsewhere/marker" ]; then ok "make -f with a space in the Makefile's directory stops on a refused line"
     else fail "make -f with a space in the Makefile's directory stops on a refused line"; echo "        got (exit $rc): $out"; fi
+}
+
+# make_tests <root> <tmp> [roles]: with roles, only the checks that use the
+# three role variables, as for the renamed copies.
+make_tests() {
+    local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo
+    if ! command -v make >/dev/null 2>&1; then
+        echo "make: SKIP - make is not on PATH"
+        return 0
+    fi
+    # The project's names for the external data root, the related-repository
+    # list, and one related-repository path variable.
+    data="$(selftest_name "$root/.env.local.example" external-data-root)"
+    repos="$(selftest_name "$root/.env.local.example" related-repos)"
+    repo="$(selftest_name "$root/.env.local.example" example-repo)"
+    mkdir -p "$mk/scripts"
+    cp "$root/Makefile" "$root/.env.local.example" "$mk/"
+    cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$mk/scripts/"
+    # Stands in for post_image_assets.sh: prints each argument in brackets.
+    printf '#!/bin/sh\nfor a; do printf "[%%s]\\n" "$a"; done\n' > "$mk/scripts/echo_args.sh"
+    # Shows whether a variable reached make and the recipe's environment.
+    printf '\nenv-probe:\n\t@echo "origin=$(origin SELFTEST_UNLISTED_ROOT) env=$${SELFTEST_UNLISTED_ROOT-unset} lint=$(LINT_SKIP)"\n' >> "$mk/Makefile"
+    # make's TMPDIR, where the copy without unlisted lines is written.
+    mkdir -p "$tmp/mktmp"
+
+    # A clean environment, so the outer make's variables do not leak in.
+    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
+    # unlisted <description> <output> <rc>: make warned about line 2 and went on.
+    unlisted() {
+        if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
+            && grep -q 'origin=undefined env=unset lint=ruff' <<<"$2"; then ok "$1"
+        else fail "$1"; echo "        got (exit $3): $2"; fi
+    }
+    no_marker() {
+        if [ -e "$mk/marker" ]; then fail "$1: code ran"; rm -f "$mk/marker"; else ok "$1: no code ran"; fi
+    }
+    stops() {  # stops <description> <make args...>
+        local desc="$1"; shift
+        out="$(mk "$@")"; rc=$?
+        if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out"; then ok "$desc"
+        else fail "$desc"; echo "        got (exit $rc): $out"; fi
+        no_marker "$desc"
+    }
+
+    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
+    if [ "$only" != roles ]; then guard_make_tests; fi
+
     printf '%s=$(shell touch marker)\n' "$data" > "$mk/.env.local"
     stops "\$(shell ...) in a path value stops make setup-data" setup-data
 
@@ -633,6 +648,15 @@ make_tests() {
     else fail "make setup-related-repos links _repos/ex to a hostile path"; echo "        got (exit $rc): $out"; fi
     no_marker "make setup-related-repos"
 
+    # IMAGES built from a hostile root, as docs/issue-comments.md shows: the
+    # file is quoted as one word, so nothing runs and the script gets the path.
+    printf '%s=%s\n' "$data" "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
+    out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" "IMAGES=\$($data)/a.png b.png")"; rc=$?
+    if [ "$rc" = 0 ] && [ "$out" = "$(printf '[r'"'"'1]\n[%s/a.png]\n[b.png]' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'")" ]; then ok "make post-image-assets passes each IMAGES file as one quoted word"
+    else fail "make post-image-assets passes each IMAGES file as one quoted word"; echo "        got (exit $rc): $out"; fi
+    no_marker "make post-image-assets"
+    if [ "$only" = roles ]; then return 0; fi
+
     # A stand-in shellcheck under the hostile directory.
     printf '#!/bin/sh\n[ "$1" = --version ] && echo "version: 0.0.0-stand-in"\nexit 0\n' > "$dir/shellcheck"
     chmod +x "$dir/shellcheck"
@@ -648,13 +672,6 @@ make_tests() {
         fail "could not make a git repository for the make lint check"
     fi
 
-    # IMAGES built from a hostile root, as docs/issue-comments.md shows: the
-    # file is quoted as one word, so nothing runs and the script gets the path.
-    printf '%s=%s\n' "$data" "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
-    out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" "IMAGES=\$($data)/a.png b.png")"; rc=$?
-    if [ "$rc" = 0 ] && [ "$out" = "$(printf '[r'"'"'1]\n[%s/a.png]\n[b.png]' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'")" ]; then ok "make post-image-assets passes each IMAGES file as one quoted word"
-    else fail "make post-image-assets passes each IMAGES file as one quoted word"; echo "        got (exit $rc): $out"; fi
-    no_marker "make post-image-assets"
     out="$(mk post-image-assets IMAGE_REF=r1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q '^Usage: make post-image-assets' <<<"$out"; then ok "make post-image-assets without IMAGES prints usage"
     else fail "make post-image-assets without IMAGES prints usage"; echo "        got (exit $rc): $out"; fi
