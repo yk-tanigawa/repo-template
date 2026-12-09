@@ -349,6 +349,21 @@ copy_tests() {
     printf 'NEW=a\nPLAIN=`SECRET`\n' > "$tmp/env"
     copy_run "$tmp/td"
     expect "with a refused line, prints the refusal" "line 2 (value has a character not allowed outside path variables)"
+    # The copy holds the lines the check read, not a second read of the file:
+    # a stand-in mktemp, which runs after the check, appends a line to it.
+    mkdir -p "$tmp/stub"
+    cat > "$tmp/stub/mktemp" <<EOF
+#!/bin/sh
+echo 'PLAIN=\$(shell SECRET)' >> '$tmp/env'
+exec '$(command -v mktemp)' "\$@"
+EOF
+    chmod +x "$tmp/stub/mktemp"
+    printf 'PLAIN=a\nNEW_ROOT=/SECRET y\n# c\nNEW_FLAG=SECRET\nROOT=/b\n' > "$tmp/env"
+    out="$(PATH="$tmp/stub:$PATH" TMPDIR="$tmp/td" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
+    [[ $out =~ $re ]] && copy="${BASH_REMATCH[1]}"
+    if [ "$rc" = 0 ] && [ -n "$copy" ] && [ "$(cat "$copy")" = "$(printf 'PLAIN=a\n\n# c\n\nROOT=/b')" ]; then ok "a line added to the file after the check does not reach the copy"
+    else fail "a line added to the file after the check does not reach the copy"; echo "        got (exit $rc): $out"; fi
+    [ -n "$copy" ] && rm -f "$copy"
     if [ -z "$(find "$tmp/td" "$tmp/t d" -mindepth 1)" ]; then ok "no copy is left in TMPDIR"
     else fail "no copy is left in TMPDIR"; find "$tmp/td" "$tmp/t d" -mindepth 1; fi
 }
@@ -431,6 +446,19 @@ make_tests() {
     printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory checks the current directory's .env.local" "$out" "$rc"
+    # Two spaces in a row, a makefile read first from MAKEFILES, and a wrapper
+    # makefile that includes this one.
+    mkdir -p "$tmp/s  p/scripts"
+    cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/s  p/"
+    cp "$mk/scripts/check_env_local.sh" "$tmp/s  p/scripts/"
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
+    unlisted "make -f with two spaces in a row in the Makefile's directory" "$out" "$rc"
+    : > "$tmp/elsewhere/first.mk"
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" MAKEFILES=first.mk make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
+    unlisted "make -f with a space in the Makefile's directory and a makefile in MAKEFILES" "$out" "$rc"
+    printf 'include %s/m\\ k/Makefile\n' "$tmp" > "$tmp/elsewhere/wrap.mk"
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f wrap.mk env-probe 2>&1)"; rc=$?
+    unlisted "a wrapper makefile that includes a Makefile whose directory has a space" "$out" "$rc"
     printf 'X := $(shell touch marker)\n' > "$tmp/elsewhere/.env.local"
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out" && [ ! -e "$tmp/elsewhere/marker" ]; then ok "make -f with a space in the Makefile's directory stops on a refused line"
@@ -518,6 +546,23 @@ make_tests() {
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out"; then ok "UNLISTED without a copy stops make help"
     else fail "UNLISTED without a copy stops make help"; echo "        got (exit $rc): $out"; fi
+    # A copy path that is not a file write_copy makes: make neither includes
+    # nor deletes it. Each file would run code if make included it.
+    mkdir -p "$tmp/notmp"
+    printf 'X := $(shell touch marker)\n' > "$tmp/victim"
+    cp "$tmp/victim" "$tmp/notmp/env_local.abc123"
+    cp "$tmp/victim" "$tmp/mktmp/settings.abc123"
+    cp "$tmp/victim" "$tmp/mktmp/env_local.abc"
+    ln -s "$tmp/victim" "$tmp/mktmp/env_local.lnk123"
+    local named
+    for named in "$tmp/victim" "$tmp/notmp/env_local.abc123" "$tmp/mktmp/settings.abc123" "$tmp/mktmp/env_local.abc" "$tmp/mktmp/env_local.lnk123"; do
+        printf 'echo "UNLISTED %s line 1 (X)"\n' "$named" > "$mk/scripts/check_env_local.sh"
+        out="$(mk help)"; rc=$?
+        if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out" && [ -e "$named" ]; then ok "UNLISTED naming ${named#"$tmp"/} stops make and keeps the file"
+        else fail "UNLISTED naming ${named#"$tmp"/} stops make and keeps the file"; echo "        got (exit $rc): $out"; fi
+        no_marker "UNLISTED naming ${named#"$tmp"/}"
+    done
+    rm -f "$tmp/mktmp/settings.abc123" "$tmp/mktmp/env_local.abc" "$tmp/mktmp/env_local.lnk123"
 }
 
 case "${1:-}" in
