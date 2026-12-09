@@ -28,7 +28,7 @@ If the project uses an external Box, Drive, raw-data, private-data, or other ext
 
 ### The .env.local Format
 
-git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code and exports its variables to every recipe. A line such as `X := $(shell ...)` would run during `make help`, a backtick in a value could run inside a recipe, and a setting such as `GIT_CLEANUP_ARGS=--execute` would turn a dry run into a deletion. So before including the file, `Makefile` runs `scripts/check_env_local.sh --copy .env.local .env.local.example` and stops every target, dry runs (`make -n`) included, when the check refuses a line. The error names the refused line numbers and reasons, never the values.
+git ignores `.env.local`, so nobody reviews it, yet `make` reads it as make code and exports its variables to every recipe. A line such as `X := $(shell ...)` would run during `make help`, a backtick in a value could run inside a recipe, and a setting such as `GIT_CLEANUP_ARGS=--execute` would turn a dry run into a deletion. So before including the file, `Makefile` runs `scripts/check_env_local.sh --copy .env.local .env.local.example` and stops every target, dry runs (`make -n`) included, when the check refuses a line. The error names the refused line numbers and reasons, never the values. A setting whose name `.env.local.example` does not list, such as `GIT_CLEANUP_ARGS`, is left out with a warning (see "Unlisted names" below).
 
 `.env.local` may hold only:
 
@@ -233,7 +233,7 @@ make git-cleanup GIT_CLEANUP_ARGS=--execute         # delete what the dry run ma
 make git-cleanup GIT_CLEANUP_ARGS='--base origin/master'   # a checkout whose default branch is master
 ```
 
-Set `GIT_CLEANUP_ARGS` on the command line. `make` refuses it in `.env.local`, so a stored `--execute` cannot turn the dry run into a deletion.
+Set `GIT_CLEANUP_ARGS` on the command line. `.env.local.example` does not list it, so `make` leaves it out of `.env.local` with a warning, and a stored `--execute` cannot turn the dry run into a deletion.
 
 - **Base branch.** Branches are compared with a remote-tracking branch, the base, chosen in this order: `--base`, for example `--base origin/master`; the `GIT_CLEANUP_BASE` environment variable, for example `GIT_CLEANUP_BASE=upstream/trunk` in `.env.local`; `origin/main`; and the branch that `origin/HEAD` points to. `origin/HEAD` records the remote's default branch; `git clone` sets it, and `git fetch` also does since git 2.48. The script stops if none of these resolves, or if the chosen base is not a remote-tracking branch, such as a local branch or a commit. The first lines of the output name the base used. Below, `main` and `origin/main` mean the base.
 - **What counts as merged.** A branch or worktree is deleted only when every commit on it is in `origin/main`, either as an ancestor or as the same change applied again (`git cherry`). A branch rebased before merging therefore counts. A squash merge of several commits does not, because it makes one new commit out of many, so its branch shows as unmerged. Projects that squash-merge will see such branches listed as unmerged and should read the listed commits before deleting.
