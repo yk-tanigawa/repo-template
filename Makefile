@@ -191,8 +191,9 @@ test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-s
 
 # Routine and full pytest runs. scripts/run_pytest.sh adds -m "not slow" to the
 # routine run, adds -n $(PYTEST_WORKERS) --dist loadfile when pytest-xdist is
-# installed, and skips with a SKIP line when pytest or tests are missing. See
-# "Keeping the Test Suite Fast" in docs/testing-guide.md.
+# installed, and skips with a SKIP line when tests/ has no test files; with test
+# files, a missing pytest fails. See "Keeping the Test Suite Fast" in
+# docs/testing-guide.md.
 pytest:
 	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) PYTEST_WORKERS=$(call shq,$(PYTEST_WORKERS)) bash "$(RUN_PYTEST)" $(PYTEST_ARGS)
 

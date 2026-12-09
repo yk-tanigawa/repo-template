@@ -13,21 +13,43 @@
 #   `<python> -m pytest`, so it uses the packages of that interpreter.
 # - Workers: when pytest-xdist is importable, the run adds
 #   -n $PYTEST_WORKERS --dist loadfile (default 4 workers). PYTEST_WORKERS may
-#   be a whole number, auto or logical; 0 runs in one process. Without
-#   pytest-xdist, the run uses one process and says so.
-# - Skips: when python3 is not found or pytest is not installed, or when pytest
-#   collects no tests (exit code 5), the run prints a SKIP line and exits 0, so
-#   `make test` passes on a machine without pytest and in a project with no
-#   tests yet. A PROJECT_PYTHON that is set but not found is an error.
+#   be a whole number, auto or logical; 0 runs in one process, as does
+#   -p no:xdist in the arguments or PYTEST_ADDOPTS. Without pytest-xdist, the
+#   run uses one process and says so.
+# - Threads: OPENBLAS_NUM_THREADS, OMP_NUM_THREADS and MKL_NUM_THREADS are
+#   exported as 1 before Python starts, unless already set.
+# - Skip: when tests/ under the current directory has no test_*.py or
+#   *_test.py file, the run prints a SKIP line and exits 0, so `make test`
+#   passes in a project with no tests yet, with or without pytest. When it has
+#   test files, a missing python3 or pytest is an error, and pytest's exit
+#   code 5 (no tests ran) is a failure. A PROJECT_PYTHON that is set but not
+#   found is always an error.
 #
 #   --self-test  run the fixture test with stub interpreters, plus a run of
 #                the real tests/conftest.py when python3 has pytest
 #
-# Exit status: pytest's own, except 0 for the skips above; 2 on a usage error.
+# Exit status: pytest's own, 0 for the skip above, 1 for a missing python3,
+# PROJECT_PYTHON or pytest, and 2 on a usage error.
 
 set -euo pipefail
 
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# Test file names, as pytest's default python_files. If pytest.ini sets
+# python_files, list the same patterns here.
+TEST_FILE_PATTERNS=("test_*.py" "*_test.py")
+
+# has_test_files: true when tests/ under the current directory holds a file
+# that matches TEST_FILE_PATTERNS, in any subdirectory.
+has_test_files() {
+    local expr=() p
+    [ -d tests ] || return 1
+    for p in "${TEST_FILE_PATTERNS[@]}"; do
+        [ "${#expr[@]}" = 0 ] || expr+=(-o)
+        expr+=(-name "$p")
+    done
+    [ -n "$(find tests \( "${expr[@]}" \) ! -type d -print -quit 2>/dev/null)" ]
+}
 
 # xdist_disabled ARGS...: true when the arguments, or PYTEST_ADDOPTS, turn
 # pytest-xdist off with -p no:xdist or -pno:xdist.
@@ -67,17 +89,24 @@ run() {
             echo "ERROR: PROJECT_PYTHON is set but not found: $python" >&2
             return 1
         fi
-    else
+    fi
+
+    if ! has_test_files; then
+        echo "SKIP: pytest (no test files in tests/ match ${TEST_FILE_PATTERNS[*]})"
+        return 0
+    fi
+
+    if [ -z "${PROJECT_PYTHON:-}" ]; then
         python=python3
         if ! command -v "$python" >/dev/null 2>&1; then
-            echo "SKIP: pytest (python3 is not found; set PROJECT_PYTHON in .env.local)"
-            return 0
+            echo "ERROR: python3 is not found, and tests/ has test files; set PROJECT_PYTHON in .env.local" >&2
+            return 1
         fi
     fi
 
     if ! "$python" -c 'import pytest' >/dev/null 2>&1; then
-        echo "SKIP: pytest is not installed for $python (install pytest and pytest-xdist to run tests/)"
-        return 0
+        echo "ERROR: pytest is not installed for $python, and tests/ has test files (install pytest and pytest-xdist, or set PROJECT_PYTHON in .env.local)" >&2
+        return 1
     fi
 
     # Set before Python starts, so a library that a pytest plugin imports
@@ -98,19 +127,27 @@ run() {
     status=0
     "$python" -m pytest ${args[@]+"${args[@]}"} "$@" || status=$?
     if [ "$status" = 5 ]; then
-        echo "SKIP: pytest collected no tests to run"
-        return 0
+        echo "ERROR: pytest ran no tests, although tests/ has test files. Check -k, -m and paths in PYTEST_ARGS, and the test file names; a routine run of a suite whose tests are all marked slow selects none (use make pytest-all)." >&2
     fi
     return "$status"
 }
 
 self_test() {
-    local tmp stubs failures=0 out status
+    local tmp stubs failures=0 out status self cwd find_cmd
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064  # expand $tmp now, while it is set
     trap "rm -rf '$tmp'" EXIT
+    self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     stubs="$tmp/bin"
-    mkdir -p "$stubs" "$tmp/empty"
+    # Stub runs start in one of these projects: tests/ with a test file, tests/
+    # with only a conftest.py (as in the template), and no tests/ at all.
+    mkdir -p "$stubs" "$tmp/nopython" "$tmp/withtests/tests" "$tmp/conftestonly/tests" "$tmp/notests"
+    touch "$tmp/withtests/tests/conftest.py" "$tmp/withtests/tests/test_a.py" \
+        "$tmp/conftestonly/tests/conftest.py"
+    cwd="$tmp/withtests"
+    # A PATH without python3 that still has find.
+    find_cmd="$(command -v find)"
+    ln -s "$find_cmd" "$tmp/nopython/find"
 
     # A stub interpreter: `-c 'import X'` succeeds when X is in STUB_MODULES;
     # `-m pytest ...` records its arguments, one per line, and the thread
@@ -139,16 +176,17 @@ EOF
             failures=$((failures + 1))
         fi
     }
-    # stub [ENV=value ...] -- [run args...]: run with the stub interpreter.
+    # stub [ENV=value ...] -- [run args...]: run with the stub interpreter,
+    # in the project $cwd.
     stub() {
         local envs=()
         while [ "$1" != -- ]; do envs+=("$1"); shift; done
         shift
         rm -f "$tmp/log"
         status=0
-        out="$(env -u OPENBLAS_NUM_THREADS -u OMP_NUM_THREADS -u MKL_NUM_THREADS -u PYTEST_ADDOPTS \
+        out="$(cd "$cwd" && env -u OPENBLAS_NUM_THREADS -u OMP_NUM_THREADS -u MKL_NUM_THREADS -u PYTEST_ADDOPTS \
             PROJECT_PYTHON="$stubs/stubpy" STUB_LOG="$tmp/log" ${envs[@]+"${envs[@]}"} \
-            bash "$0" "$@" 2>&1)" || status=$?
+            bash "$self" "$@" 2>&1)" || status=$?
     }
     logged() { [ -f "$tmp/log" ] && [ "$(paste -sd' ' "$tmp/log")" = "$1" ]; }
 
@@ -197,13 +235,31 @@ EOF
     check "-p no:other keeps xdist" logged "-m not slow -n 4 --dist loadfile -p no:randomly"
 
     stub STUB_MODULES="" --
-    check "no pytest: exits 0" [ "$status" = 0 ]
-    check "no pytest: SKIP line" grep -q "^SKIP: pytest is not installed" <<<"$out"
-    check "no pytest: pytest not run" [ ! -f "$tmp/log" ]
+    check "no pytest, test files: exit 1" [ "$status" = 1 ]
+    check "no pytest, test files: ERROR line" grep -q "^ERROR: pytest is not installed" <<<"$out"
+    check "no pytest, test files: pytest not run" [ ! -f "$tmp/log" ]
 
     stub STUB_MODULES="pytest" STUB_EXIT=5 --
-    check "no tests collected: exits 0" [ "$status" = 0 ]
-    check "no tests collected: SKIP line" grep -q "^SKIP: pytest collected no tests" <<<"$out"
+    check "no tests collected, test files: exit 5" [ "$status" = 5 ]
+    check "no tests collected, test files: ERROR line" grep -q "^ERROR: pytest ran no tests" <<<"$out"
+    check "no tests collected, test files: no SKIP line" eval '! grep -q SKIP <<<"$out"'
+
+    for cwd in "$tmp/conftestonly" "$tmp/notests"; do
+        stub STUB_MODULES="" --
+        check "no test files ($(basename "$cwd")), no pytest: exits 0" [ "$status" = 0 ]
+        check "no test files ($(basename "$cwd")): SKIP line" grep -q "^SKIP: pytest (no test files in tests/" <<<"$out"
+        stub STUB_MODULES="pytest xdist" --
+        check "no test files ($(basename "$cwd")), pytest installed: SKIP, pytest not run" \
+            eval '[ "$status" = 0 ] && [ ! -f "$tmp/log" ]'
+    done
+    cwd="$tmp/withtests"
+
+    mkdir -p "$tmp/nested/tests/unit"
+    touch "$tmp/nested/tests/unit/parser_test.py"
+    cwd="$tmp/nested"
+    stub STUB_MODULES="" --
+    check "a nested *_test.py counts as a test file" [ "$status" = 1 ]
+    cwd="$tmp/withtests"
 
     stub STUB_MODULES="pytest" STUB_EXIT=1 --
     check "failing tests: exit 1" [ "$status" = 1 ]
@@ -215,9 +271,13 @@ EOF
     check "missing PROJECT_PYTHON: ERROR line" grep -q "^ERROR: PROJECT_PYTHON is set but not found" <<<"$out"
 
     status=0
-    out="$(env -u PROJECT_PYTHON PATH="$tmp/empty" "$BASH" "$0" 2>&1)" || status=$?
-    check "no python3 on PATH: exits 0" [ "$status" = 0 ]
-    check "no python3 on PATH: SKIP line" grep -q "^SKIP: pytest (python3 is not found" <<<"$out"
+    out="$(cd "$tmp/withtests" && env -u PROJECT_PYTHON PATH="$tmp/nopython" "$BASH" "$self" 2>&1)" || status=$?
+    check "no python3 on PATH, test files: exit 1" [ "$status" = 1 ]
+    check "no python3 on PATH, test files: ERROR line" grep -q "^ERROR: python3 is not found" <<<"$out"
+    status=0
+    out="$(cd "$tmp/conftestonly" && env -u PROJECT_PYTHON PATH="$tmp/nopython" "$BASH" "$self" 2>&1)" || status=$?
+    check "no python3 on PATH, no test files: exits 0" [ "$status" = 0 ]
+    check "no python3 on PATH, no test files: SKIP line" grep -q "^SKIP: pytest (no test files" <<<"$out"
 
     # A real run of tests/conftest.py and pytest.ini, when python3 has pytest.
     local repo py=python3 conftest ini
@@ -296,9 +356,11 @@ EOF
         else
             echo "  SKIP: xdist runs ($py has no pytest-xdist)"
         fi
+        real -- -k no_such_test
+        check "a -k that selects nothing: exit 5" eval '[ "$status" = 5 ] && grep -q "^ERROR: pytest ran no tests" <<<"$out"'
         rm "$proj/tests/test_fixture.py"
         real --
-        check "no tests: SKIP and exit 0" eval '[ "$status" = 0 ] && grep -q "^SKIP: pytest collected no tests" <<<"$out"'
+        check "no test files: SKIP and exit 0" eval '[ "$status" = 0 ] && grep -q "^SKIP: pytest (no test files" <<<"$out"'
     fi
 
     if [ "$failures" = 0 ]; then
