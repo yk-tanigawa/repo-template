@@ -60,6 +60,7 @@ selftest_re='#(.*[;[:blank:]])?selftest=([A-Za-z-]+)([;[:blank:]]|$)'
 selftest_any_re='(.)selftest=([^;[:blank:]]*)(.*)$'
 control_re='[[:cntrl:]]'
 newline=$'\n'
+tab=$'\t'
 
 reserved_name() {
     case "$1" in
@@ -218,6 +219,14 @@ selftest_name() {
     esac
 }
 
+# has_target <makefile> <target>: whether a rule line in <makefile> names
+# <target>. The make checks skip a target that a project's Makefile does not
+# have, such as git-cleanup or post-image-assets in a project that dropped it.
+has_target() {
+    local re="^([^${tab}:#=][^:#=]*[[:blank:]])?$2([[:blank:]][^:#=]*)?::?([^=]|\$)"
+    grep -Eq "$re" "$1"
+}
+
 # selftest_marker_problems <example>: each selftest= marker in a trailing
 # comment of <example> that does not declare a known role, as
 # "line N (selftest=VALUE)", joined with "; ". selftest_name skips such a
@@ -241,7 +250,7 @@ selftest_marker_problems() {
 }
 
 self_test() {
-    local script root tmp out rc fails=0 hostile
+    local script root tmp out rc fails=0 hostile i
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
@@ -390,6 +399,16 @@ EOF
     if [ "$rc" = 0 ] && [ -z "$out" ]; then ok "every selftest= marker in .env.local.example names a known role"
     else fail "every selftest= marker in .env.local.example names a known role: $out (known roles: external-data-root, related-repos, example-repo)"; fi
 
+    echo "Makefile targets:"
+    printf '%s\n' 'lint: a b' 'x setup-data y: z' 'git-cleanup::' 'post-image-assets := 1' '# check: comment' \
+        $'\t@echo "make setup-related-repos: help text"' 'check-lint-more: x' 'help :' > "$tmp/targets.mk"
+    out=""
+    for i in lint setup-data git-cleanup post-image-assets check setup-related-repos check-lint help; do
+        if has_target "$tmp/targets.mk" "$i"; then out="$out $i"; fi
+    done
+    if [ "$out" = " lint setup-data git-cleanup help" ]; then ok "rule lines name targets; a variable, a comment, a recipe line or a longer name do not"
+    else fail "rule lines name targets; a variable, a comment, a recipe line or a longer name do not"; echo "        got:$out"; fi
+
     make_tests "$root" "$tmp"
     renamed_tests "$root" "$tmp"
 
@@ -470,7 +489,9 @@ renamed_copy() {
     for i in 0 1 2; do olds+=("$(selftest_name "$root/.env.local.example" "${roles[$i]}")"); done
     mkdir -p "$dir/scripts"
     cp "$root/Makefile" "$dir/"
-    cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$dir/scripts/"
+    for i in check_env_local.sh worktree_setup.sh lint.sh; do
+        if [ -f "$root/scripts/$i" ]; then cp "$root/scripts/$i" "$dir/scripts/"; fi
+    done
     sed -e 's/;[[:blank:]]*selftest=[A-Za-z-]*//' -e 's/[[:blank:]]*#[[:blank:]]*selftest=[A-Za-z-]*//' \
         "$root/.env.local.example" > "$dir/.env.local.example"
     for i in 0 1 2; do
@@ -511,7 +532,10 @@ renamed_tests() {
     # example does not list: make leaves them out, so nothing is linked.
     n="$(renamed_fails undeclared no MYPROJ_DATA_ROOT MYPROJ_RELATED_REPOS MYPROJ_EXAMPLE_REPO)"
     log="$tmp/renamed-undeclared.log"
-    want="FAIL  make setup-data links _data to a hostile path${newline}FAIL  make setup-related-repos links _repos/ex to a hostile path${newline}FAIL  make post-image-assets passes each IMAGES file as one quoted word"
+    want="FAIL  make setup-data links _data to a hostile path${newline}FAIL  make setup-related-repos links _repos/ex to a hostile path"
+    if has_target "$root/Makefile" post-image-assets; then
+        want="$want${newline}FAIL  make post-image-assets passes each IMAGES file as one quoted word"
+    fi
     if [ "$(grep -o 'FAIL  .*' "$log")" = "$want" ] && grep -q 'warning: .*line 1 (PROJECT_EXTERNAL_DATA_ROOT); line 2 (PROJECT_EXAMPLE_REPO); line 3 (PROJECT_RELATED_REPOS)' "$log"; then
         ok "MYPROJ_ names without markers: exactly the setup-data, setup-related-repos and post-image-assets checks fail, as the PROJECT_ names are left out"
     else fail "MYPROJ_ names without markers: exactly the setup-data, setup-related-repos and post-image-assets checks fail, as the PROJECT_ names are left out"; cat "$log"; fi
@@ -551,11 +575,13 @@ guard_make_tests() {
     else fail "make -n warns too and leaves the name out"; echo "        got (exit $rc): $out"; fi
     if [ -z "$(find "$tmp/mktmp" -name 'env_local.*')" ]; then ok "no copy is left in make's TMPDIR"
     else fail "no copy is left in make's TMPDIR"; fi
-    printf 'GIT_CLEANUP_ARGS=--execute\n' > "$mk/.env.local"
-    out="$(mk -n git-cleanup)"; rc=$?
-    if [ "$rc" = 0 ] && grep -q 'warning: .*line 1 (GIT_CLEANUP_ARGS)' <<<"$out" && ! grep -q 'git_cleanup.sh.*--execute' <<<"$out"; then
-        ok "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"
-    else fail "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"; echo "        got (exit $rc): $out"; fi
+    if needs git-cleanup "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"; then
+        printf 'GIT_CLEANUP_ARGS=--execute\n' > "$mk/.env.local"
+        out="$(mk -n git-cleanup)"; rc=$?
+        if [ "$rc" = 0 ] && grep -q 'warning: .*line 1 (GIT_CLEANUP_ARGS)' <<<"$out" && ! grep -q 'git_cleanup.sh.*--execute' <<<"$out"; then
+            ok "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"
+        else fail "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"; echo "        got (exit $rc): $out"; fi
+    fi
 
     # make -f from another directory: the Makefile's directory has a space,
     # and the .env.local checked is the current directory's.
@@ -587,7 +613,7 @@ guard_make_tests() {
 # make_tests <root> <tmp> [roles]: with roles, only the checks that use the
 # three role variables, as for the renamed copies.
 make_tests() {
-    local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo
+    local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo name
     if ! command -v make >/dev/null 2>&1; then
         echo "make: SKIP - make is not on PATH"
         return 0
@@ -599,7 +625,9 @@ make_tests() {
     repo="$(selftest_name "$root/.env.local.example" example-repo)"
     mkdir -p "$mk/scripts"
     cp "$root/Makefile" "$root/.env.local.example" "$mk/"
-    cp "$root/scripts/check_env_local.sh" "$root/scripts/worktree_setup.sh" "$root/scripts/lint.sh" "$mk/scripts/"
+    for name in check_env_local.sh worktree_setup.sh lint.sh; do
+        if [ -f "$root/scripts/$name" ]; then cp "$root/scripts/$name" "$mk/scripts/"; fi
+    done
     # Stands in for post_image_assets.sh: prints each argument in brackets.
     printf '#!/bin/sh\nfor a; do printf "[%%s]\\n" "$a"; done\n' > "$mk/scripts/echo_args.sh"
     # Shows whether a variable reached make and the recipe's environment.
@@ -617,6 +645,11 @@ make_tests() {
     }
     no_marker() {
         if [ -e "$mk/marker" ]; then fail "$1: code ran"; rm -f "$mk/marker"; else ok "$1: no code ran"; fi
+    }
+    needs() {  # needs <target> <description>: false, with a SKIP line, without <target>
+        if has_target "$mk/Makefile" "$1"; then return 0; fi
+        echo "  SKIP  $2: Makefile has no $1 target"
+        return 1
     }
     stops() {  # stops <description> <make args...>
         local desc="$1"; shift
@@ -650,11 +683,13 @@ make_tests() {
 
     # IMAGES built from a hostile root, as docs/issue-comments.md shows: the
     # file is quoted as one word, so nothing runs and the script gets the path.
-    printf '%s=%s\n' "$data" "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
-    out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" "IMAGES=\$($data)/a.png b.png")"; rc=$?
-    if [ "$rc" = 0 ] && [ "$out" = "$(printf '[r'"'"'1]\n[%s/a.png]\n[b.png]' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'")" ]; then ok "make post-image-assets passes each IMAGES file as one quoted word"
-    else fail "make post-image-assets passes each IMAGES file as one quoted word"; echo "        got (exit $rc): $out"; fi
-    no_marker "make post-image-assets"
+    if needs post-image-assets "make post-image-assets passes each IMAGES file as one quoted word"; then
+        printf '%s=%s\n' "$data" "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'" > "$mk/.env.local"
+        out="$(mk post-image-assets POST_IMAGE_ASSETS=scripts/echo_args.sh IMAGE_REF="r'1" "IMAGES=\$($data)/a.png b.png")"; rc=$?
+        if [ "$rc" = 0 ] && [ "$out" = "$(printf '[r'"'"'1]\n[%s/a.png]\n[b.png]' "$tmp/data/x\`touch marker\`; touch marker; (y) & 'z'")" ]; then ok "make post-image-assets passes each IMAGES file as one quoted word"
+        else fail "make post-image-assets passes each IMAGES file as one quoted word"; echo "        got (exit $rc): $out"; fi
+        no_marker "make post-image-assets"
+    fi
     if [ "$only" = roles ]; then return 0; fi
 
     # A stand-in shellcheck under the hostile directory.
@@ -663,7 +698,11 @@ make_tests() {
     printf 'LINT_SKIP=ruff\nLINT_SHELLCHECK=%s/shellcheck\n' "$dir" > "$mk/.env.local"
     # A clean environment here too: a git hook exports GIT_DIR and
     # GIT_INDEX_FILE, and git add would then write to the caller's repository.
-    if (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 sh -c 'git init -q . && git add Makefile scripts') >/dev/null 2>&1; then
+    if ! needs lint "make lint runs LINT_SHELLCHECK from a hostile path"; then
+        :
+    elif [ ! -f "$mk/scripts/lint.sh" ]; then
+        echo "  SKIP  make lint runs LINT_SHELLCHECK from a hostile path: no scripts/lint.sh"
+    elif (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 sh -c 'git init -q . && git add Makefile scripts') >/dev/null 2>&1; then
         out="$(mk lint)"; rc=$?
         if [ "$rc" = 0 ] && grep -q 'Running shellcheck 0.0.0-stand-in' <<<"$out"; then ok "make lint runs LINT_SHELLCHECK from a hostile path"
         else fail "make lint runs LINT_SHELLCHECK from a hostile path"; echo "        got (exit $rc): $out"; fi
@@ -672,9 +711,11 @@ make_tests() {
         fail "could not make a git repository for the make lint check"
     fi
 
-    out="$(mk post-image-assets IMAGE_REF=r1)"; rc=$?
-    if [ "$rc" != 0 ] && grep -q '^Usage: make post-image-assets' <<<"$out"; then ok "make post-image-assets without IMAGES prints usage"
-    else fail "make post-image-assets without IMAGES prints usage"; echo "        got (exit $rc): $out"; fi
+    if needs post-image-assets "make post-image-assets without IMAGES prints usage"; then
+        out="$(mk post-image-assets IMAGE_REF=r1)"; rc=$?
+        if [ "$rc" != 0 ] && grep -q '^Usage: make post-image-assets' <<<"$out"; then ok "make post-image-assets without IMAGES prints usage"
+        else fail "make post-image-assets without IMAGES prints usage"; echo "        got (exit $rc): $out"; fi
+    fi
 
     # A warning on stderr, as from BASH_ENV or an unknown locale, does not
     # count as the verdict.
