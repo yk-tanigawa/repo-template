@@ -144,9 +144,11 @@ contains_line() { grep -qxF -- "$2" <<<"$1"; }
 # resolved once (see cache_job_dirs). job_labels maps each entry to how a KEEP
 # line names it ("job 4242", or "array job 5000, 200 task(s)"), and job_tasks
 # counts the jobs listed. The cache lasts one run, so each job is read once,
-# and a job list identical to the previous one is not read again.
+# and a job list identical to the previous one is not read again, unless a
+# job on it was said to have ended (job_list_ended=1): that job is asked
+# about again, in case the answer was wrong.
 sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why=""
-job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0 job_list_prev="" job_list_ok=0
+job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0 job_list_prev="" job_list_ok=0 job_list_ended=0
 recent_minutes=60
 # Processes: proc_state is ok, none (no /proc, as on macOS) or failed.
 proc_root="${GIT_CLEANUP_PROC_ROOT:-/proc}" proc_state="" proc_fail_why=""
@@ -189,7 +191,7 @@ jobs_failed() { job_query_failed=1 job_fail_why="$1" job_list_ok=0; }
 # the list is the same as last time, nothing else is read. On a failed or
 # unexpected answer, set job_query_failed (with job_fail_why).
 refresh_jobs() {
-    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups err="$job_cache/sched.err"
+    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups ended=0 err="$job_cache/sched.err"
     job_query_failed=0 job_fail_why=""
     case "$sched" in
         slurm)
@@ -282,7 +284,13 @@ refresh_jobs() {
             fi
             raw="$ids"
             if [ "$job_list_ok" = 1 ] && [ "$raw" = "$job_list_prev" ]; then
-                debug "job list unchanged since the last check; nothing read again"; return 0
+                if [ "$job_list_ended" = 0 ]; then
+                    debug "job list unchanged since the last check; nothing read again"; return 0
+                fi
+                # Fail closed: a job said to have ended while still listed may
+                # be running after all, so it is asked about again. Jobs
+                # already read come from the cache.
+                debug "job list unchanged, but a job said to have ended is asked about again"
             fi
             job_list_ok=0 job_ids="" job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0
             # One line per job id: qstat -u lists an array job's running
@@ -296,7 +304,8 @@ refresh_jobs() {
                 if ! qstat -j "$id" > "$f.tmp" 2>"$err"; then
                     rm -f "$f.tmp"
                     # A job that ended since `qstat -u` is no longer in use.
-                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then continue; fi
+                    # It is not cached, so the next check asks about it again.
+                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then ended=1; continue; fi
                     jobs_failed "qstat -j $id failed: $(head -n 1 "$err")"; return 0
                 fi
                 cmd="$(awk -F': *' '$1 == "script_file" { print $2; exit }' "$f.tmp")"
@@ -314,7 +323,7 @@ refresh_jobs() {
         *) return 0 ;;
     esac
     build_job_table
-    job_list_prev="$raw" job_list_ok=1
+    job_list_prev="$raw" job_list_ok=1 job_list_ended="$ended"
 }
 
 # Write the table job_using looks a worktree up in: job_cache/table.r has one
@@ -1460,12 +1469,63 @@ EOF
     echo "in use: stub Grid Engine, --execute (the wt-arr worktrees are no longer in use):"
     out="$(PATH="$tmp/bin-sge:$PATH" GIT_CLEANUP_SCHEDULER=sge GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
     expect "worktrees are removed" 'removed worktree .*/wt-arr-solo$'
-    expect "an unchanged qstat list is not read again" '^debug: job list unchanged since the last check; nothing read again$'
-    if [ "$(grep -c '^debug: reading the job text of ' <<<"$out")" = 3 ]; then
-        echo "  ok    qstat -j asked once for each job (two jobs and one that ended)"
+    expect "an unchanged qstat list with a job that ended is read again" '^debug: job list unchanged, but a job said to have ended is asked about again$'
+    if [ "$(grep -c '^debug: reading the job text of 77[79]$' <<<"$out")" = 2 ]; then
+        echo "  ok    qstat -j asked once for each running job"
     else
-        echo "  FAIL  expected 3 qstat -j reads, got: $(grep -c '^debug: reading the job text of ' <<<"$out")"; fails=$((fails + 1))
+        echo "  FAIL  expected one qstat -j read each of 777 and 779, got: $(grep -c '^debug: reading the job text of 77[79]$' <<<"$out")"; fails=$((fails + 1))
     fi
+    if [ "$(grep -c '^debug: reading the job text of 778$' <<<"$out")" -ge 2 ]; then
+        echo "  ok    the job that ended is asked about at every check"
+    else
+        echo "  FAIL  the job that ended was not asked about again"; fails=$((fails + 1))
+    fi
+
+    # Grid Engine job 878 is listed by `qstat -u` every time, but the first
+    # `qstat -j 878` says it does not exist, as a transient answer could;
+    # from the second on, it gives cwd: wt-sge-again. The list never
+    # changes, so only asking about 878 again keeps wt-sge-again.
+    (
+        set -e
+        for w in wt-sge-again wt-sge-free1 wt-sge-free2; do
+            git -C "$tmp/work" worktree add -q --detach "$tmp/$w" main
+        done
+        mkdir -p "$tmp/bin-sge2"
+        cat > "$tmp/bin-sge2/qstat" <<'EOF'
+#!/bin/sh
+T=@TMP@
+d="$(dirname "$0")"
+if [ "$1" = -u ]; then
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    878 0.5 a u r\n'
+elif [ "$1" = -j ] && [ "$2" = 878 ]; then
+    n=$(($(cat "$d/calls" 2>/dev/null || echo 0) + 1))
+    echo "$n" > "$d/calls"
+    if [ "$n" -gt 1 ]; then
+        printf 'job_number:  878\ncwd:  %s/wt-sge-again\nscript_file:  /elsewhere/a.sh\n' "$T"
+    else
+        printf 'Following jobs do not exist: \n%s\n' "$2" >&2
+        exit 1
+    fi
+else
+    printf 'Following jobs do not exist: \n%s\n' "$2" >&2
+    exit 1
+fi
+EOF
+        sed -i.orig "s|@TMP@|$tmp|" "$tmp/bin-sge2/qstat"
+        chmod +x "$tmp/bin-sge2/qstat"
+        backdate "$tmp"/wt-sge-* "$tmp"/work/.git/worktrees/wt-sge-*
+    ) || { echo "FAIL: could not build the second Grid Engine fixture"; return 1; }
+
+    echo "in use: stub Grid Engine, a job first said to have ended, --execute:"
+    rm -f "$tmp/bin-sge2/calls"
+    out="$(PATH="$tmp/bin-sge2:$PATH" GIT_CLEANUP_SCHEDULER=sge GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect "unused worktrees are removed" 'removed worktree .*/wt-sge-free2$'
+    expect "a job said to have ended is asked about again" '^debug: job list unchanged, but a job said to have ended is asked about again$'
+    expect "once it is read, an unchanged list is not read again" '^debug: job list unchanged since the last check; nothing read again$'
+    if [ -d "$tmp/wt-sge-again" ]; then echo "  ok    wt-sge-again kept"; else echo "  FAIL  wt-sge-again should be kept"; fails=$((fails + 1)); fi
+    for w in wt-sge-free1 wt-sge-free2; do
+        if [ -d "$tmp/$w" ]; then echo "  FAIL  $w should be removed"; fails=$((fails + 1)); else echo "  ok    $w removed"; fi
+    done
 
     # A stub git in front of the real one. For a worktree named wt-fail-*,
     # `git worktree remove` unregisters and deletes it, puts its files and a
