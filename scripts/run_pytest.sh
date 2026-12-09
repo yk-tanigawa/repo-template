@@ -29,6 +29,22 @@ set -euo pipefail
 
 usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 
+# xdist_disabled ARGS...: true when the arguments, or PYTEST_ADDOPTS, turn
+# pytest-xdist off with -p no:xdist or -pno:xdist.
+xdist_disabled() {
+    local prev="" a
+    local -a addopts=()
+    # Split PYTEST_ADDOPTS on whitespace, as pytest does for simple values.
+    read -r -a addopts <<<"${PYTEST_ADDOPTS:-}" || true
+    for a in ${addopts[@]+"${addopts[@]}"} "$@"; do
+        if [ "$a" = "-pno:xdist" ] || { [ "$prev" = "-p" ] && [ "$a" = "no:xdist" ]; }; then
+            return 0
+        fi
+        prev="$a"
+    done
+    return 1
+}
+
 run() {
     local all=0 python workers status
     if [ "${1:-}" = "--all" ]; then
@@ -66,7 +82,7 @@ run() {
 
     local args=()
     [ "$all" = 1 ] || args+=(-m "not slow")
-    if [ "$workers" = 0 ]; then
+    if [ "$workers" = 0 ] || xdist_disabled "$@"; then
         :
     elif "$python" -c 'import xdist' >/dev/null 2>&1; then
         args+=(-n "$workers" --dist loadfile)
@@ -158,6 +174,16 @@ EOF
     stub STUB_MODULES="pytest xdist" -- -k "a b" -m slow
     check "extra arguments come last" logged "-m not slow -n 4 --dist loadfile -k a b -m slow"
 
+    stub STUB_MODULES="pytest xdist" -- -p no:xdist -x
+    check "-p no:xdist: no xdist arguments" logged "-m not slow -p no:xdist -x"
+    check "-p no:xdist: no note" eval '! grep -q NOTE <<<"$out"'
+    stub STUB_MODULES="pytest xdist" -- --all -pno:xdist
+    check "-pno:xdist: no xdist arguments" logged "-pno:xdist"
+    stub STUB_MODULES="pytest xdist" PYTEST_ADDOPTS="-q -p no:xdist" --
+    check "PYTEST_ADDOPTS -p no:xdist: no xdist arguments" logged "-m not slow"
+    stub STUB_MODULES="pytest xdist" -- -p no:randomly
+    check "-p no:other keeps xdist" logged "-m not slow -n 4 --dist loadfile -p no:randomly"
+
     stub STUB_MODULES="" --
     check "no pytest: exits 0" [ "$status" = 0 ]
     check "no pytest: SKIP line" grep -q "^SKIP: pytest is not installed" <<<"$out"
@@ -237,6 +263,9 @@ EOF
             check "two xdist workers, routine run" grep -q "= 1 passed in" <<<"$out"
             real PYTEST_WORKERS=2 -- --all
             check "two xdist workers, full run" grep -q "2 passed" <<<"$out"
+            real PYTEST_WORKERS=2 -- --all -p no:xdist
+            check "-p no:xdist with PYTEST_WORKERS=2 runs in one process" \
+                eval '[ "$status" = 0 ] && grep -q "2 passed" <<<"$out"'
         else
             echo "  SKIP: xdist runs ($py has no pytest-xdist)"
         fi
