@@ -23,8 +23,10 @@
 #
 # Values: a path variable, one whose line in <example> has a trailing comment
 # starting with `# path`, may hold any byte except `$` and ASCII control
-# characters (tab included), and must not end in a backslash. Any other
-# variable may hold only letters, digits, spaces and the characters _./:@%+,=~#-
+# characters (tab included), and must not end in a backslash. make keeps the
+# spaces at the end of a value, before a `#` comment or not, so a path value
+# must not end in spaces. Any other variable may hold only letters, digits,
+# spaces and the characters _./:@%+,=~#-
 #
 # Unlisted names: a NAME=value line whose NAME <example> does not list, such
 # as one that a newer branch's example lists, is not refused when its value
@@ -48,7 +50,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; }
 
 assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
 operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
@@ -59,6 +61,9 @@ copy_path_re='^/[A-Za-z0-9_./-]+$'
 selftest_re='#(.*[;[:blank:]])?selftest=([A-Za-z-]+)([;[:blank:]]|$)'
 selftest_any_re='(.)selftest=([^;[:blank:]]*)(.*)$'
 control_re='[[:cntrl:]]'
+# The value make reads, before its first # that no backslash escapes, as group
+# 1; group 3 is that # or nothing.
+make_value_re='^(([^#\\]|\\.)*)(#|$)'
 newline=$'\n'
 tab=$'\t'
 
@@ -164,6 +169,12 @@ check() {
                     "a control character") note "$n" "path value contains a control character" ;;
                     "a trailing backslash") note "$n" "path value ends in a backslash" ;;
                 esac
+                # make keeps the blanks at the end of a value, before a
+                # comment or not. Blanks alone make an empty value.
+                if [ -z "$why" ] && [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
+                    if [ -n "${BASH_REMATCH[3]}" ]; then note "$n" "path value ends in spaces before a comment"
+                    else note "$n" "path value ends in spaces"; fi
+                fi
             elif ! [[ $value =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
             fi
@@ -371,6 +382,26 @@ EOF
     run "$tmp/env"
     expect "\$, a tab, a trailing backslash and control characters are refused" "line 1 (path value contains a dollar sign); line 2 (path value contains a dollar sign); line 3 (path value contains a control character); line 4 (path value ends in a backslash); line 5 (path value contains a control character); line 6 (path value contains a control character)"
     no_secret "path values"
+
+    # make keeps the blanks before a # comment, and at the end of a line, as
+    # part of the value; \# is not a comment.
+    echo "path values, spaces at the end:"
+    printf '%s\n' 'ROOT=/SECRET/b    # a comment' 'ROOT=/SECRET/b #' 'ROOT=/SECRET/b   ' \
+        'ROOT=/SECRET/x \#y  # c' 'ROOT=/My Box/SECRET #1' 'ROOT=/a\SECRET # c' > "$tmp/env"
+    run "$tmp/env"
+    local sp="path value ends in spaces" spc="path value ends in spaces before a comment"
+    expect "spaces before a comment, after an escaped \\# or a backslash, and at the end of the line are refused" "line 1 ($spc); line 2 ($spc); line 3 ($sp); line 4 ($spc); line 5 ($spc); line 6 ($spc)"
+    no_secret "path values with spaces at the end"
+    printf 'ROOT=/a/SECRET\t\nROOT=/a/SECRET\t# c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a tab at the end, or before a comment, is refused as a control character" "line 1 (path value contains a control character); line 2 (path value contains a control character)"
+    printf '%s\n' 'ROOT=/My Box/data' 'ROOT = /My Box/data' 'ROOT=/a/b# c' 'ROOT=      # a comment' 'ROOT=   ' \
+        'ROOT=/a/b \# c' 'PLAIN=abc    # a comment' 'PLAIN=abc   ' 'OTHER= v  #' > "$tmp/env"
+    run "$tmp/env"
+    expect "inner spaces, a comment with no space before it, an empty value with spaces, an escaped \\#, and plain values with spaces at the end are accepted" OK
+    printf 'PLAIN=a\nNEW_ROOT=/SECRET/b    # c\nNEW_ROOT2=/SECRET/b   \n' > "$tmp/env"
+    run "$tmp/env"
+    expect "unlisted names with spaces at the end are reported, not refused, as make leaves them out" "UNLISTED line 2 (NEW_ROOT); line 3 (NEW_ROOT2)"
 
     echo ".env.local.example:"
     run "$root/.env.local.example" "$root/.env.local.example"
@@ -581,6 +612,11 @@ guard_make_tests() {
     fi
     printf 'SELFTEST_UNLISTED_ROOT=$(shell touch marker)\n' > "$mk/.env.local"
     stops "\$(shell ...) in an unlisted name's value stops make help" help
+    printf '%s=/SECRET/x    # a comment\n' "$data" > "$mk/.env.local"
+    stops "spaces before a comment in a path value stop make help" help
+    if grep -q 'line 1 (path value ends in spaces before a comment)' <<<"$out" && ! grep -q SECRET <<<"$out"; then
+        ok "make names the reason and prints no value"
+    else fail "make names the reason and prints no value"; echo "        got (exit $rc): $out"; fi
 
     echo "make, unlisted names:"
     printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET/My Box (1) `touch marker`; & x\n' > "$mk/.env.local"
