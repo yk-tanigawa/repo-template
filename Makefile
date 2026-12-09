@@ -25,11 +25,13 @@ shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 # make runs from the repository root and reads .env.local from the current
 # directory. The script and .env.local.example come from the Makefile's
 # directory. When that path has a space, as with make -f '/a b/Makefile',
-# MAKEFILE_LIST is several words, so the whole list is taken as the path when
-# it names a file.
+# MAKEFILE_LIST is several words. It may also start with makefiles read
+# earlier, from MAKEFILES or a wrapper that includes this one. So the path is
+# the longest tail of MAKEFILE_LIST, as written with its spaces, that starts
+# after a space and names a file.
 override ENV_LOCAL_GUARD_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
 ifneq (1,$(words $(MAKEFILE_LIST)))
-override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(strip $(MAKEFILE_LIST))); [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"),$(ENV_LOCAL_GUARD_DIR))
+override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(MAKEFILE_LIST)); while [ ! -f "$$f" ] && [[ $$f == *" "* ]]; do f="$${f#* }"; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"),$(ENV_LOCAL_GUARD_DIR))
 endif
 override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
