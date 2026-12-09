@@ -41,7 +41,10 @@ Checks (the name in brackets is the one used in the report and in fail_on):
   [memory]    with SSOT_MEMORY_DIR set, a memory note that holds an
               instruction must be a short pointer to an existing canonical
               section; notes whose type is exempt (user, project, reference
-              by default) are facts and are skipped
+              by default) are facts and are skipped; a feedback note with
+              scope: personal (one person's standing approval or preference)
+              needs no pointer but keeps the word limit, and any other scope
+              value is reported
   [hierarchy] a link that bypasses a subdirectory's README.md index and
               points straight into that subdirectory
 
@@ -947,14 +950,23 @@ class Checker:
             note_type = m.group(1) if m else ""
             if note_type in mcfg["exempt_types"]:
                 continue
+            # scope: personal marks a feedback note as a standing approval or preference of one person,
+            # which has no doc section to point to. Any other value is reported rather than guessed at.
+            scopes = [v.strip().strip("\"'") for v in re.findall(r"^\s*scope:[ \t]*([^#\n]*)", fm, re.M)]
+            for value in scopes:
+                if value != "personal":
+                    self.add("memory", where, 'scope "%s" is not recognized; the only accepted value is personal' % value)
+            personal = note_type == "feedback" and bool(scopes) and all(v == "personal" for v in scopes)
             resolved = self.check_links(body, None, self.root, where, offset, page=Doc(path, name, body, offset))
             words = len(body.split())
-            if resolved == 0:
+            if resolved == 0 and not personal:
                 self.add("memory", where, "%s note holds an instruction but points to no canonical section; "
-                         "move the rule to a doc and leave a pointer, or tag the note with an exempt type"
+                         "move the rule to a doc and leave a pointer, tag the note with an exempt type, or, for "
+                         "one person's standing approval or preference, type it feedback with scope: personal"
                          % (note_type or "untyped"))
             if words > mcfg["max_words"]:
-                self.add("memory", where, "%d words (limit %d) for a pointer note" % (words, mcfg["max_words"]))
+                self.add("memory", where, "%d words (limit %d) for a %s note"
+                         % (words, mcfg["max_words"], "personal" if personal else "pointer"))
             for line, _kind, text in Doc(path, name, body, offset).blocks:
                 if self.unpointed(text, set(), self.root) != split_sentences(text):
                     continue
@@ -1160,6 +1172,61 @@ metadata:
 ---
 
 The shared build machine has 64 cores and is free most evenings, so long checks can run there without waiting for the queue. """ + "More detail. " * 60 + "\n",
+    # scope: personal marks a feedback note as one person's standing approval or preference.
+    "personal.md": """---
+name: personal
+type: feedback
+scope: personal
+---
+
+For my pull request branches, you may push fixes after the review passes.
+""",
+    "personal-metadata.md": """---
+name: personal-metadata
+metadata:
+  type: feedback
+  scope: "personal"
+---
+
+For my pull request branches, you may push fixes after the review passes.
+""",
+    "personal-unscoped.md": """---
+name: personal-unscoped
+type: feedback
+---
+
+For my pull request branches, you may push fixes after the review passes.
+""",
+    "personal-untyped.md": """---
+name: personal-untyped
+scope: personal
+---
+
+For my pull request branches, you may push fixes after the review passes.
+""",
+    "personal-typo.md": """---
+name: personal-typo
+type: feedback
+scope: persnal
+---
+
+For my pull request branches, you may push fixes after the review passes.
+""",
+    "personal-long.md": """---
+name: personal-long
+type: feedback
+scope: personal
+---
+
+For my pull request branches, you may push fixes after the review passes. """ + "And one more preference. " * 20 + "\n",
+    "fact-scoped.md": """---
+name: fact-scoped
+type: user
+scope: team
+---
+
+The maintainer reviews pull requests in the morning.
+""",
 }
 
 
@@ -1339,6 +1406,20 @@ def run_self_test():
         expect(has("link", "broken-pointer.md", "Job Submisson") and has("memory", "broken-pointer.md"),
                "memory note with a broken pointer flagged")
         expect(not any("fact.md" in w or "MEMORY.md" in w for _c, w, _m in findings), "exempt memory type and index skipped")
+        expect(not any("/personal.md" in w for _c, w, _m in findings), "feedback note with scope: personal needs no pointer")
+        expect(not any("/personal-metadata.md" in w for _c, w, _m in findings),
+               "feedback note with scope: personal under metadata needs no pointer")
+        expect(has("memory", "personal-unscoped.md", "points to no canonical section"),
+               "feedback note without scope and without a pointer still flagged")
+        expect(has("memory", "personal-untyped.md", "points to no canonical section"),
+               "scope: personal on a note without a type does not exempt it")
+        expect(has("memory", "personal-typo.md", 'scope "persnal"'), "unknown scope value reported")
+        expect(has("memory", "personal-typo.md", "points to no canonical section"),
+               "a note with an unknown scope value is not exempt from the pointer")
+        expect(has("memory", "personal-long.md", "words (limit 80)")
+               and not has("memory", "personal-long.md", "points to no canonical section"),
+               "personal note over the word limit flagged, without a pointer finding")
+        expect(not any("fact-scoped.md" in w for _c, w, _m in findings), "scope on an exempt type is ignored")
 
         # SSOT_MEMORY_DIR as make passes it: spaces kept before an inline comment, ~, a relative path.
         expect(memory_dir_from_env(mem + "           ") == mem, "%s value with trailing spaces is stripped" % MEMORY_ENV)

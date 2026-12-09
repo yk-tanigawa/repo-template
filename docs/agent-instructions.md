@@ -56,7 +56,7 @@ Each instruction has one canonical home: a section of a doc in `docs/`. Everythi
 
 - **Durable instructions go in `docs/` first.** When the maintainer gives a durable working instruction, add it to the doc section it belongs in, by pull request. `AGENTS.md` routes to that section.
 - **Everything else points.** Skills (`.claude/skills/*/SKILL.md`), agent definitions, tasks files, handoffs, subagent prompts, and an agent's own memory notes name the doc file and section, as `"Section" in docs/x.md` or `docs/x.md "Section"`, and leave the rule there. A skill gives the order of the steps and holds no rules of its own.
-- **Memory keeps what has no repository home:** facts about the people, the machine, and the state of ongoing work, plus pointers. A memory note about an instruction is one or two lines that name the doc section.
+- **Memory keeps what has no repository home,** for example: the people and how they like to work, the machine's configuration, the state of ongoing work, goals and deadlines beyond this repository (such as milestones or funding grants), standing approvals or preferences the maintainer set for their own sessions, and pointers. A memory note about an instruction is one or two lines that name the doc section.
 - **The doc wins.** When a pointer, skill, or memory note disagrees with a doc, follow the doc and fix the copy.
 
 Copies drift. A skill that restates "ask before each job submission" keeps saying it after the doc changes to "agreed analyses need no confirmation", and an agent that reads the skill follows the old rule.
@@ -75,7 +75,7 @@ Copies drift. A skill that restates "ask before each job submission" keeps sayin
 | `size` | a pointer file over its word limit with no pointer to a canonical doc, or with more unpointed rules than its limit |
 | `link` | a pointer to a section that does not exist: a Markdown link with a `#anchor`, or a quoted heading in either form above (a quoted bold lead-in, such as `**Label.**`, also counts as a section). A Markdown link resolves as on GitHub, from the linking file's folder (or from the root when it starts with `/`); a path in prose, such as `docs/x.md`, is read from the root first |
 | `external_link` | a `link` finding whose target lies under a path in `[links] external_paths`, such as a related repository's clone under `_repos/`; reported for review only by default |
-| `memory` | with `SSOT_MEMORY_DIR` set, an instruction note in that agent memory directory that does not point to an existing canonical section, runs over its word limit, or restates a canonical sentence |
+| `memory` | with `SSOT_MEMORY_DIR` set, an instruction note in that agent memory directory that does not point to an existing canonical section (a `feedback` note with `scope: personal` needs no pointer), runs over its word limit, restates a canonical sentence, or has a `scope` other than `personal` |
 | `hierarchy` | a link that bypasses a subdirectory's `README.md` index and points straight into that subdirectory |
 
 The checks are lexical: they find restated and drifted wording, and a contradiction phrased in new words can pass. Read each finding before changing anything.
@@ -100,6 +100,22 @@ Pointer only. Canonical rule: docs/jobs.md, "Job Submission".
 ```
 
 Notes of type `user`, `project`, or `reference` hold facts and are exempt. A `feedback` note, or a note without a type, holds an instruction: it must point to an existing canonical section and stay within the word limit (80 words by default). Index files such as `MEMORY.md` are skipped.
+
+A standing approval or preference the maintainer set for their own sessions has no doc section to point to. Save it as a `feedback` note with `scope: personal` in its frontmatter, in the same place as its type:
+
+```markdown
+---
+name: push-after-review
+description: The maintainer's standing approval for their own pull request branches
+metadata:
+  type: feedback
+  scope: personal
+---
+
+For my pull request branches, you may push fixes after the review passes.
+```
+
+The check does not ask such a note for a pointer, but it keeps the word limit, so a personal note cannot grow into a second rulebook, and it still reports a sentence that restates a canonical one. `personal` is the only accepted value: any other `scope` is reported, and the note is checked as a plain `feedback` note. On a note of an exempt type, `scope` changes nothing. A note that says how the project works for any agent is a plain `feedback` note and points to its doc section. A standing approval never loosens a rule in docs, such as the rule in "Outward-Facing Actions" in `docs/manager-agent.md` that a subagent never pushes or posts in a public repository; when they disagree, the doc wins.
 
 ## Prefer Concrete Commands
 

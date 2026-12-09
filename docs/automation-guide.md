@@ -77,6 +77,8 @@ When a defect turns up in a pattern the repository repeats, such as a helper cop
 
 For repeated writing or review work, agents should suggest templates, rubrics, or checklists before improvising a new evaluation each time.
 
+Before adding a skill, `make` target, script, or doc section, check whether an existing one already owns that function: one tool owns each function, and a second tool for the same function drifts from the first and leaves agents unsure which to follow. Extend the owner or point to it instead of duplicating it. When two tools overlap, consolidate them under one owner and turn the other into a pointer or remove it. This holds across repositories too: a wrapper or pointer skill in one repository points to the tool's home and does not copy it. "One Source for Each Instruction" in `docs/agent-instructions.md` covers instructions, and "Single Source of Truth" in `docs/writing-guide.md` covers documentation.
+
 Before adding automation, agents should clarify:
 
 - which parts are deterministic
