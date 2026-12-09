@@ -191,16 +191,19 @@ jobs_failed() { job_query_failed=1 job_fail_why="$1" job_list_ok=0; }
 # the list is the same as last time, nothing else is read. On a failed or
 # unexpected answer, set job_query_failed (with job_fail_why).
 refresh_jobs() {
-    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups ended=0 err="$job_cache/sched.err"
+    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups tot seen_arr ended=0 err="$job_cache/sched.err"
     job_query_failed=0 job_fail_why=""
     case "$sched" in
         slurm)
             # One call for every job: %A the job id (an array task's own id),
             # %F the array job's id (the job id for a job that is not an
             # array), %Z the working directory, %o the command (the batch
-            # script's path). `scontrol show job` takes seconds per job on a
-            # busy cluster, so it is not asked for each.
-            if ! ids="$(squeue -u "$sched_user" -h -o $'%A\t%F\t%Z\t%o' 2>"$err")"; then
+            # script's path). -r lists every task of an array job on its own
+            # line; without it, squeue shows an array job's pending tasks on
+            # one line, with the array job's own id, so they would count as
+            # one job that is not an array. `scontrol show job` takes seconds
+            # per job on a busy cluster, so it is not asked for each.
+            if ! ids="$(squeue -u "$sched_user" -h -r -o $'%A\t%F\t%Z\t%o' 2>"$err")"; then
                 jobs_failed "squeue failed: $(head -n 1 "$err")"; return 0
             fi
             bad="$(grep -vE $'^[0-9]+\t[0-9]+\t' <<<"$ids" | grep -v '^$' || true)"
@@ -215,21 +218,33 @@ refresh_jobs() {
             # One line per job: the tasks of an array job that share a
             # working directory and command are one job, with every
             # task's text the same. Each line is "<tasks>\t<first task's
-            # id>\t<array job id>\t<WorkDir>\t<command>", in the order squeue
-            # listed them.
+            # id>\t<array>\t<array job id>\t<WorkDir>\t<command>", in the
+            # order squeue listed them. <array> is how a KEEP line counts
+            # the array job: its tasks on every line with the same %F, as
+            # its tasks may be in several groups; or 0 for a job that is not
+            # an array (one line, whose id is its %F).
             groups="$(LC_ALL=C awk '
                 $0 != "" {
                     a = $0; sub(/\t.*/, "", a)
                     k = $0; sub(/^[^\t]*\t/, "", k)
-                    if (!(k in n)) { order[++m] = k; first[k] = a }
-                    n[k]++
+                    f = k; sub(/\t.*/, "", f)
+                    if (!(k in n)) { order[++m] = k; first[k] = a; fid[k] = f }
+                    n[k]++; t[f]++
+                    if (a != f) isarr[f] = 1
                 }
-                END { for (i = 1; i <= m; i++) print n[order[i]] "\t" first[order[i]] "\t" order[i] }
+                END {
+                    for (i = 1; i <= m; i++) {
+                        k = order[i]; f = fid[k]
+                        print n[k] "\t" first[k] "\t" ((t[f] > 1 || f in isarr) ? t[f] : 0) "\t" k
+                    }
+                }
             ' <<<"$ids")" || { jobs_failed "could not group the squeue lines"; return 0; }
+            seen_arr=" "
             while IFS= read -r line; do
                 [ -n "$line" ] || continue
                 n="${line%%$'\t'*}" line="${line#*$'\t'}"
                 a="${line%%$'\t'*}" line="${line#*$'\t'}"
+                tot="${line%%$'\t'*}" line="${line#*$'\t'}"
                 arr="${line%%$'\t'*}" key="${line#*$'\t'}"
                 # Split by hand: read with IFS=tab would merge an empty %Z.
                 wd="${key%%$'\t'*}" cmd="${key#*$'\t'}"
@@ -250,9 +265,14 @@ refresh_jobs() {
                 done
                 job_ids="$job_ids $name"
                 job_tasks=$((job_tasks + n))
-                if [ "$n" -gt 1 ] || [ "$a" != "$arr" ]; then
-                    job_arrays=$((job_arrays + 1)) job_array_tasks=$((job_array_tasks + n))
-                    job_labels="$job_labels$name"$'\t'"array job $arr, $n task(s)"$'\n'
+                if [ "$tot" -gt 0 ]; then
+                    # Counted once per array job, however many groups it has.
+                    case "$seen_arr" in
+                        *" $arr "*) ;;
+                        *) seen_arr="$seen_arr$arr "
+                           job_arrays=$((job_arrays + 1)) job_array_tasks=$((job_array_tasks + tot)) ;;
+                    esac
+                    job_labels="$job_labels$name"$'\t'"array job $arr, $tot task(s)"$'\n'
                 fi
                 [ -e "$job_cache/$name.key" ] && continue
                 debug "reading the job text of $arr ($n task(s))"
@@ -1465,6 +1485,44 @@ EOF
         if [ -d "$tmp/$w" ]; then echo "  ok    $w kept"; else echo "  FAIL  $w should be kept"; fails=$((fails + 1)); fi
     done
     if [ -d "$tmp/wt-arr-free" ]; then echo "  FAIL  wt-arr-free should be removed"; fails=$((fails + 1)); else echo "  ok    wt-arr-free removed"; fi
+
+    # Array job 5400 has three pending tasks, all in WorkDir wt-pend. Without
+    # -r, squeue shows them on one line with the array job's own id, as
+    # `5400_[1-3]`; with -r, one line per task. Array job 5500 has tasks
+    # 5501 and 5502 in wt-split-a and task 5503 in wt-split-b, so its tasks
+    # fall into two cache entries.
+    (
+        set -e
+        for w in wt-pend wt-split-a wt-split-b; do
+            git -C "$tmp/work" worktree add -q --detach "$tmp/$w" main
+        done
+        mkdir -p "$tmp/bin-array2"
+        cat > "$tmp/bin-array2/squeue" <<'EOF'
+#!/bin/sh
+T=@TMP@
+r=0
+for o in "$@"; do case "$o" in -r|--array) r=1 ;; esac; done
+if [ "$r" = 1 ]; then
+    for i in 1 2 3; do printf '5400\t5400\t%s/wt-pend\t/elsewhere/pend.sh\n' "$T"; done
+else
+    printf '5400\t5400\t%s/wt-pend\t/elsewhere/pend.sh\n' "$T"
+fi
+printf '5501\t5500\t%s/wt-split-a\t/elsewhere/split.sh\n' "$T"
+printf '5502\t5500\t%s/wt-split-a\t/elsewhere/split.sh\n' "$T"
+printf '5503\t5500\t%s/wt-split-b\t/elsewhere/split.sh\n' "$T"
+EOF
+        printf '#!/bin/sh\nexit 1\n' > "$tmp/bin-array2/scontrol"
+        sed -i.orig "s|@TMP@|$tmp|" "$tmp/bin-array2/squeue"
+        chmod +x "$tmp/bin-array2/squeue" "$tmp/bin-array2/scontrol"
+        backdate "$tmp"/wt-pend "$tmp"/wt-split-* "$tmp"/work/.git/worktrees/wt-pend "$tmp"/work/.git/worktrees/wt-split-*
+    ) || { echo "FAIL: could not build the pending and split array-job fixture"; return 1; }
+
+    echo "in use: stub Slurm, a pending array job and one split across directories:"
+    out="$(PATH="$tmp/bin-array2:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "every task is counted, each array job once" 'batch jobs: 6 running or pending job\(s\) of .* checked with squeue, 6 of them tasks of 2 array job\(s\)$'
+    expect "a pending array job is named as one, with its task count" 'KEEP    .*/wt-pend  .*in use by array job 5400, 3 task\(s\) \(runs from .*/wt-pend\)$'
+    expect "an array job split across directories is named with all its tasks (1)" 'KEEP    .*/wt-split-a  .*in use by array job 5500, 3 task\(s\) \(runs from .*/wt-split-a\)$'
+    expect "an array job split across directories is named with all its tasks (2)" 'KEEP    .*/wt-split-b  .*in use by array job 5500, 3 task\(s\) \(runs from .*/wt-split-b\)$'
 
     echo "in use: stub Grid Engine, --execute (the wt-arr worktrees are no longer in use):"
     out="$(PATH="$tmp/bin-sge:$PATH" GIT_CLEANUP_SCHEDULER=sge GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
