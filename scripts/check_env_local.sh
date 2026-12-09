@@ -76,27 +76,25 @@ path_value_reason() {
     fi
 }
 
-# write_copy <file> <unlisted line numbers, newline-separated>: write <file>
-# with those lines blanked to a new owner-only file; print its path.
+# write_copy <text>: write <text> to a new owner-only file; print its path.
+# The text is the lines the check read, so a change to the file after the
+# check does not reach the copy.
 write_copy() {
-    local file="$1" skip="$2" dir copy="" line n=0
+    local dir copy=""
     for dir in "${TMPDIR:-/tmp}" /tmp; do
         copy="$(umask 077 && mktemp "$dir/env_local.XXXXXX" 2>/dev/null)" || { copy=""; continue; }
         [[ $copy =~ $copy_path_re ]] && break
         rm -f -- "$copy"; copy=""
     done
     [ -n "$copy" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        n=$((n + 1))
-        if [[ $skip == *"$newline$n$newline"* ]]; then echo; else printf '%s\n' "$line"; fi
-    done < "$file" > "$copy" || { rm -f -- "$copy"; return 1; }
+    printf '%s' "$1" > "$copy" || { rm -f -- "$copy"; return 1; }
     echo "$copy"
 }
 
 check() {
     local copy_mode="$1" file="$2" example="$3"
-    local listed="$newline" paths="$newline" skip="$newline"
-    local line name value chunk newlines n i why copy out="" unlisted=""
+    local listed="$newline" paths="$newline" kept=""
+    local line name value chunk newlines n i why copy out="" unlisted="" drop
     local -a reasons=()
 
     note() { [ -n "${reasons[$1]:-}" ] || reasons[$1]="$2"; }
@@ -133,6 +131,7 @@ check() {
     n=0
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
+        drop=""
         if [[ $line == *$'\r'* ]]; then
             note "$n" "carriage return"
         elif [[ $line =~ ^[[:blank:]]*$ ]]; then
@@ -149,7 +148,7 @@ check() {
                     note "$n" "unlisted name with a \$, a control character or a trailing backslash in its value"
                 else
                     unlisted="$unlisted${unlisted:+; }line $n ($name)"
-                    skip="$skip$n$newline"
+                    drop=1
                 fi
             elif [[ $paths == *"$newline$name$newline"* ]]; then
                 why="$(path_value_reason "$value")"
@@ -166,6 +165,8 @@ check() {
         else
             note "$n" "not a NAME=value setting, a comment or a blank line"
         fi
+        # The copy make includes: these lines, with unlisted ones blanked.
+        if [ -n "$drop" ]; then kept="$kept$newline"; else kept="$kept$line$newline"; fi
     done < "$file"
 
     if [ "${#reasons[@]}" = 0 ] && [ -z "$unlisted" ]; then
@@ -174,7 +175,7 @@ check() {
     fi
     if [ "${#reasons[@]}" = 0 ]; then
         if [ "$copy_mode" = copy ]; then
-            copy="$(write_copy "$file" "$skip")" || {
+            copy="$(write_copy "$kept")" || {
                 echo "cannot write a copy of the settings file without its unlisted lines"
                 return 1
             }
