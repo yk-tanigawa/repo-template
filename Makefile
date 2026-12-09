@@ -41,9 +41,13 @@ ifeq (OK,$(ENV_LOCAL_GUARD_OUT))
 include .env.local
 else
 ifeq (UNLISTED,$(firstword $(ENV_LOCAL_GUARD_OUT)))
-override ENV_LOCAL_GUARD_COPY := $(word 2,$(ENV_LOCAL_GUARD_OUT))
-ifeq (,$(and $(filter /%,$(ENV_LOCAL_GUARD_COPY)),$(wildcard $(ENV_LOCAL_GUARD_COPY))))
-$(error .env.local was not checked: $(ENV_LOCAL_GUARD_OUT))
+# The copy is included and deleted only when it is what the script writes: a
+# regular file of yours, not a symlink, that mktemp named env_local.XXXXXX in
+# $TMPDIR or /tmp. Anything else, as from a broken or edited script, stops make
+# before it includes or deletes the named file.
+override ENV_LOCAL_GUARD_COPY := $(shell f=$(call shq,$(word 2,$(ENV_LOCAL_GUARD_OUT))); d="$${f%/*}"; [[ $$f =~ ^/[A-Za-z0-9_./-]+/env_local\.[A-Za-z0-9]{6}$$ ]] && { [ "$$d" = "$${TMPDIR:-/tmp}" ] || [ "$$d" = /tmp ]; } && [ -f "$$f" ] && [ ! -L "$$f" ] && [ -O "$$f" ] && printf '%s' "$$f")
+ifeq (,$(ENV_LOCAL_GUARD_COPY))
+$(error .env.local was not checked: the check script did not name a copy it writes: $(ENV_LOCAL_GUARD_OUT))
 endif
 $(warning warning: .env.local.example does not list the names on these .env.local lines, so make leaves them out: $(wordlist 3,$(words $(ENV_LOCAL_GUARD_OUT)),$(ENV_LOCAL_GUARD_OUT)). They may belong to a newer branch; see "The .env.local Format" in docs/local-development.md)
 # -include: the copy is deleted next, and make would otherwise stop when it
