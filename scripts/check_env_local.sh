@@ -23,8 +23,10 @@
 #
 # Values: a path variable, one whose line in <example> has a trailing comment
 # starting with `# path`, may hold any byte except `$` and ASCII control
-# characters (tab included), and must not end in a backslash. Any other
-# variable may hold only letters, digits, spaces and the characters _./:@%+,=~#-
+# characters (tab included), and must not end in a backslash. make keeps the
+# spaces at the end of a value, before a `#` comment or not, so a path value
+# must not end in spaces. Any other variable may hold only letters, digits,
+# spaces and the characters _./:@%+,=~#-
 #
 # Unlisted names: a NAME=value line whose NAME <example> does not list, such
 # as one that a newer branch's example lists, is not refused when its value
@@ -48,7 +50,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; }
 
 assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
 operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
@@ -59,6 +61,9 @@ copy_path_re='^/[A-Za-z0-9_./-]+$'
 selftest_re='#(.*[;[:blank:]])?selftest=([A-Za-z-]+)([;[:blank:]]|$)'
 selftest_any_re='(.)selftest=([^;[:blank:]]*)(.*)$'
 control_re='[[:cntrl:]]'
+# The value make reads, before its first # that no backslash escapes, as group
+# 1; group 3 is that # or nothing.
+make_value_re='^(([^#\\]|\\.)*)(#|$)'
 newline=$'\n'
 tab=$'\t'
 
@@ -164,6 +169,12 @@ check() {
                     "a control character") note "$n" "path value contains a control character" ;;
                     "a trailing backslash") note "$n" "path value ends in a backslash" ;;
                 esac
+                # make keeps the blanks at the end of a value, before a
+                # comment or not. Blanks alone make an empty value.
+                if [ -z "$why" ] && [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
+                    if [ -n "${BASH_REMATCH[3]}" ]; then note "$n" "path value ends in spaces before a comment"
+                    else note "$n" "path value ends in spaces"; fi
+                fi
             elif ! [[ $value =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
             fi
