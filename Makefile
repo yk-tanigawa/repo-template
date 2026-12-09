@@ -40,6 +40,7 @@ ifeq (,$(ENV_LOCAL_GUARD_OUT))
 $(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
 endif
 ifeq (OK,$(ENV_LOCAL_GUARD_OUT))
+# Not atomic with the check, on purpose: who can edit .env.local can edit this.
 include .env.local
 else
 ifeq (UNLISTED,$(firstword $(ENV_LOCAL_GUARD_OUT)))
