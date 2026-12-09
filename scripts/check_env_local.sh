@@ -227,6 +227,17 @@ has_target() {
     grep -Eq "$re" "$1"
 }
 
+# example_lists <example> <name>: whether <example> lists <name>, as check
+# reads it. The make checks use LINT_SKIP as a listed plain setting, and skip
+# that use in a project whose example does not list it.
+example_lists() {
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ $line =~ $example_re ]] && [ "${BASH_REMATCH[1]}" = "$2" ]; then return 0; fi
+    done < "$1"
+    return 1
+}
+
 # selftest_marker_problems <example>: each selftest= marker in a trailing
 # comment of <example> that does not declare a known role, as
 # "line N (selftest=VALUE)", joined with "; ". selftest_name skips such a
@@ -409,6 +420,11 @@ EOF
     if [ "$out" = " lint setup-data git-cleanup help" ]; then ok "rule lines name targets; a variable, a comment, a recipe line or a longer name do not"
     else fail "rule lines name targets; a variable, a comment, a recipe line or a longer name do not"; echo "        got:$out"; fi
 
+    printf '%s\n' '# LINT_SKIPX=' '# text LINT_SKIP=x' '#LINT_SKIP=  # tools' > "$tmp/lists"
+    printf '%s\n' '# LINT_SKIPX=' 'LINT_SKIP_=' > "$tmp/lists-not"
+    if example_lists "$tmp/lists" LINT_SKIP && ! example_lists "$tmp/lists-not" LINT_SKIP; then ok "example_lists finds # NAME= and not a longer name or NAME= in text"
+    else fail "example_lists finds # NAME= and not a longer name or NAME= in text"; fi
+
     make_tests "$root" "$tmp"
     renamed_tests "$root" "$tmp"
 
@@ -558,9 +574,11 @@ guard_make_tests() {
     printf 'X := $(shell touch marker)\n' > "$mk/.env.local"
     stops "X := \$(shell ...) stops make help" help
     stops "X := \$(shell ...) stops make -n help" -n help
-    printf 'LINT_SKIP=`touch marker`\n' > "$mk/.env.local"
-    stops "a backtick in LINT_SKIP stops make help" help
-    stops "a backtick in LINT_SKIP stops make -n lint" -n lint
+    if [ -n "$lint" ]; then
+        printf 'LINT_SKIP=`touch marker`\n' > "$mk/.env.local"
+        stops "a backtick in LINT_SKIP stops make help" help
+        stops "a backtick in LINT_SKIP stops make -n lint" -n lint
+    fi
     printf 'SELFTEST_UNLISTED_ROOT=$(shell touch marker)\n' > "$mk/.env.local"
     stops "\$(shell ...) in an unlisted name's value stops make help" help
 
@@ -571,7 +589,7 @@ guard_make_tests() {
     no_marker "an unlisted name"
     out="$(mk -n env-probe)"; rc=$?
     if [ "$rc" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$out" && ! grep -q SECRET <<<"$out" \
-        && grep -q 'origin=undefined .* lint=ruff' <<<"$out"; then ok "make -n warns too and leaves the name out"
+        && grep -Eq "origin=undefined .* lint=$lint\"?\$" <<<"$out"; then ok "make -n warns too and leaves the name out"
     else fail "make -n warns too and leaves the name out"; echo "        got (exit $rc): $out"; fi
     if [ -z "$(find "$tmp/mktmp" -name 'env_local.*')" ]; then ok "no copy is left in make's TMPDIR"
     else fail "no copy is left in make's TMPDIR"; fi
@@ -613,7 +631,7 @@ guard_make_tests() {
 # make_tests <root> <tmp> [roles]: with roles, only the checks that use the
 # three role variables, as for the renamed copies.
 make_tests() {
-    local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo name
+    local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo name lint=ruff
     if ! command -v make >/dev/null 2>&1; then
         echo "make: SKIP - make is not on PATH"
         return 0
@@ -635,12 +653,22 @@ make_tests() {
     # make's TMPDIR, where the copy without unlisted lines is written.
     mkdir -p "$tmp/mktmp"
 
+    # LINT_SKIP is the listed plain setting the checks set. Without it in the
+    # example, make leaves it out: the checks that a listed setting is kept, or
+    # that a bad value in it stops make, are skipped.
+    if ! example_lists "$mk/.env.local.example" LINT_SKIP; then
+        lint=""
+        if [ "$only" != roles ]; then
+            echo "  SKIP  a backtick in LINT_SKIP stops make, and the unlisted-name checks keep LINT_SKIP: .env.local.example does not list LINT_SKIP"
+        fi
+    fi
+
     # A clean environment, so the outer make's variables do not leak in.
     mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
     # unlisted <description> <output> <rc>: make warned about line 2 and went on.
     unlisted() {
         if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
-            && grep -q 'origin=undefined env=unset lint=ruff' <<<"$2"; then ok "$1"
+            && grep -Eq "origin=undefined env=unset lint=$lint\$" <<<"$2"; then ok "$1"
         else fail "$1"; echo "        got (exit $3): $2"; fi
     }
     no_marker() {
