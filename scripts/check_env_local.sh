@@ -68,11 +68,14 @@ reserved_name() {
     return 1
 }
 
-# path_value_reason <value>: the reason a path-variable value is refused, if any.
+# path_value_reason <value>: set why to the reason a path-variable value is
+# refused, or to nothing. It sets a variable rather than printing, so the check
+# does not start a subshell for each line.
 path_value_reason() {
-    if [[ $1 == *'$'* ]]; then echo "a dollar sign"
-    elif [[ $1 =~ $control_re ]]; then echo "a control character"
-    elif [[ $1 == *\\ ]]; then echo "a trailing backslash"
+    why=""
+    if [[ $1 == *'$'* ]]; then why="a dollar sign"
+    elif [[ $1 =~ $control_re ]]; then why="a control character"
+    elif [[ $1 == *\\ ]]; then why="a trailing backslash"
     fi
 }
 
@@ -144,14 +147,15 @@ check() {
             if reserved_name "$name"; then
                 note "$n" "name reserved by make"
             elif [[ $listed != *"$newline$name$newline"* ]]; then
-                if [ -n "$(path_value_reason "$value")" ]; then
+                path_value_reason "$value"
+                if [ -n "$why" ]; then
                     note "$n" "unlisted name with a \$, a control character or a trailing backslash in its value"
                 else
                     unlisted="$unlisted${unlisted:+; }line $n ($name)"
                     drop=1
                 fi
             elif [[ $paths == *"$newline$name$newline"* ]]; then
-                why="$(path_value_reason "$value")"
+                path_value_reason "$value"
                 case "$why" in
                     "a dollar sign") note "$n" "path value contains a dollar sign" ;;
                     "a control character") note "$n" "path value contains a control character" ;;
