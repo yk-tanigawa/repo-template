@@ -930,6 +930,10 @@ class Checker:
     # -- [memory] -------------------------------------------------------------
     def check_memory(self):
         mcfg = self.config["memory"]
+        if not os.path.isabs(self.memory_dir):
+            self.add("memory", self.memory_dir, "%s is a relative path, which resolves differently in each worktree; "
+                     "give an absolute path or one that starts with ~" % MEMORY_ENV)
+            return
         if not os.path.isdir(self.memory_dir):
             self.add("memory", self.memory_dir, "%s is not a directory" % MEMORY_ENV)
             return
@@ -1336,6 +1340,15 @@ def run_self_test():
                "memory note with a broken pointer flagged")
         expect(not any("fact.md" in w or "MEMORY.md" in w for _c, w, _m in findings), "exempt memory type and index skipped")
 
+        # SSOT_MEMORY_DIR as make passes it: spaces kept before an inline comment, ~, a relative path.
+        expect(memory_dir_from_env(mem + "           ") == mem, "%s value with trailing spaces is stripped" % MEMORY_ENV)
+        expect(memory_dir_from_env("   ") is None, "%s of only spaces counts as unset" % MEMORY_ENV)
+        expect(memory_dir_from_env("~/notes") == os.path.join(os.path.expanduser("~"), "notes"),
+               "%s value starting with ~ is expanded" % MEMORY_ENV)
+        relative = Checker(repo, config, memory_dir_from_env("memory")).run()
+        expect(any(c == "memory" and "relative path" in m for c, _w, m in relative),
+               "relative %s refused with a finding" % MEMORY_ENV)
+
         no_mem = Checker(repo, config, None).run()
         expect(not any(c == "memory" for c, _w, _m in no_mem), "memory check skipped when %s is unset" % MEMORY_ENV)
 
@@ -1362,6 +1375,16 @@ def run_self_test():
     return 0
 
 
+def memory_dir_from_env(value):
+    """Return the memory directory named by SSOT_MEMORY_DIR, or None when unset or empty.
+
+    make keeps the spaces before an inline comment in .env.local, so the value is
+    stripped; a leading ~ is expanded. A relative path is left for check_memory to refuse.
+    """
+    value = (value or "").strip()
+    return os.path.expanduser(value) if value else None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Single-source-of-truth checks for Markdown instructions.")
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1378,7 +1401,7 @@ def main(argv=None):
     except (ConfigError, ValueError, re.error) as e:
         print("ssot_check: config error: %s" % e, file=sys.stderr)
         return 2
-    memory_dir = os.environ.get(MEMORY_ENV) or None
+    memory_dir = memory_dir_from_env(os.environ.get(MEMORY_ENV))
     print("ssot_check: root %s, config %s%s" % (
         args.root, config_path if os.path.exists(config_path) else "(built-in defaults)",
         ", memory %s" % memory_dir if memory_dir else ""))
