@@ -53,7 +53,7 @@ Delete this section if the repository is not hosted.
 
 Use `make` as the project command interface. The `Makefile` should define the common commands so humans and agents do not have to rediscover framework-specific commands on each machine.
 
-Before running `make` targets that depend on local paths, credentials, external data, or rendering tools, inspect `.env.local.example` and check whether `.env.local` is configured. Non-secret machine-specific values such as local Python paths, conda environment names, Box or Drive roots, and private data roots should live in `.env.local`. Keep credentials out of it and use the relevant tool's own credential storage instead, as described in `docs/local-development.md`. Track `.env.local.example` as documentation and keep `.env.local` untracked. `make` checks `.env.local` before reading it and stops unless it holds only plain `NAME=value` settings that `.env.local.example` lists.
+Before running `make` targets that depend on local paths, credentials, external data, or rendering tools, inspect `.env.local.example` and check whether `.env.local` is configured. Non-secret machine-specific values such as local Python paths, conda environment names, Box or Drive roots, and private data roots should live in `.env.local`. Keep credentials out of it and use the relevant tool's own credential storage instead, as described in `docs/local-development.md`. Track `.env.local.example` as documentation and keep `.env.local` untracked. `make` checks `.env.local` before reading it and stops unless it holds only plain `NAME=value` settings, and it leaves out, with a warning, settings that `.env.local.example` does not list.
 
 When the project needs local context from another clone, keep that clone path in `.env.local`, list it in `PROJECT_RELATED_REPOS`, and expose it through the tracked `_repos/` directory as an ignored symlink. Run `make setup` to create or refresh configured `_repos/` links.
 
@@ -66,6 +66,7 @@ make install
 make dev
 make build
 make test
+make pytest
 make lint
 make format
 make clean
@@ -96,7 +97,8 @@ Update this list to match the project. Keep the top-level documentation stable a
 - `README.md`: project overview, workflow, and high-level layout
 - `Makefile`: stable command interface for humans and agents
 - `docs/`: maintainer notes and durable conventions
-- `scripts/`: helper scripts exposed through `Makefile` targets, such as `scripts/git_cleanup.sh` for `make git-cleanup`, `scripts/post_image_assets.sh` for `make post-image-assets`, `scripts/lint.sh` for `make lint`, and `scripts/worktree_setup.sh` for `make worktree-setup`
+- `scripts/`: helper scripts exposed through `Makefile` targets, such as `scripts/git_cleanup.sh` for `make git-cleanup`, `scripts/post_image_assets.sh` for `make post-image-assets`, `scripts/lint.sh` for `make lint`, `scripts/run_pytest.sh` for `make pytest`, and `scripts/worktree_setup.sh` for `make worktree-setup`
+- `tests/`: pytest suite and `tests/conftest.py`; `make pytest` runs it
 - `.claude/skills/`: Claude Code skills that order the steps of a documented procedure; the rules stay in `docs/`
 - `agent-feedback/`: optional tracked notes from agents about repository friction, reviewed in batches; see `agent-feedback/README.md`
 - `_inbox/`: short-lived local intake area for unsorted files; contents are ignored except `_inbox/README.md`
@@ -106,6 +108,7 @@ Update this list to match the project. Keep the top-level documentation stable a
 - `TEMPLATE_SOURCE.md`: record of the template version used to initialize or refresh the project
 - `.env.local.example`: documented machine-specific configuration variables
 - `ruff.toml`: ruff rules used by `make lint`
+- `pytest.ini`: pytest settings used by `make pytest`
 - `ssot.toml`: settings for `make check-ssot`, the single-source-of-truth check
 - `.gitignore`: local config, dependencies, and generated artifacts
 

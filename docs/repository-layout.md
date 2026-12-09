@@ -8,7 +8,8 @@ This document describes top-level files, path conventions, generated artifacts, 
 - `AGENTS.md`: agent-specific operating rules and handoff behavior.
 - `Makefile`: stable command interface for humans and agents.
 - `docs/`: maintainer notes for durable conventions.
-- `scripts/`: helper scripts exposed through `Makefile` targets, such as `scripts/git_cleanup.sh` for `make git-cleanup`, `scripts/post_image_assets.sh` for `make post-image-assets`, `scripts/lint.sh` for `make lint`, `scripts/worktree_setup.sh` for `make worktree-setup`, and `scripts/ssot_check.py` for `make check-ssot`.
+- `scripts/`: helper scripts exposed through `Makefile` targets, such as `scripts/git_cleanup.sh` for `make git-cleanup`, `scripts/post_image_assets.sh` for `make post-image-assets`, `scripts/lint.sh` for `make lint`, `scripts/run_pytest.sh` for `make pytest` and `make pytest-all`, `scripts/worktree_setup.sh` for `make worktree-setup`, and `scripts/ssot_check.py` for `make check-ssot`.
+- `tests/`: the pytest suite. `tests/conftest.py` registers the `slow` marker and limits math-library threads; see "Keeping the Test Suite Fast" in `docs/testing-guide.md`.
 - `.claude/skills/`: Claude Code skills. A skill orders the steps of a procedure documented in `docs/` and holds no rules of its own.
 - `agent-feedback/`: optional tracked folder of unreviewed agent friction notes, reviewed by the maintainer in batches; see `agent-feedback/README.md`.
 - `_inbox/`: short-lived intake folder for unsorted files; contents are ignored except `_inbox/README.md`.
@@ -18,6 +19,7 @@ This document describes top-level files, path conventions, generated artifacts, 
 - `TEMPLATE_SOURCE.md`: template source identifier and update history.
 - `.env.local.example`: documented local configuration variables.
 - `ruff.toml`: the ruff rule set that `make lint` applies to Python files.
+- `pytest.ini`: pytest settings; it limits collection to `tests/`.
 - `ssot.toml`: what `make check-ssot` scans and how strict it is; see "The Single-Source-of-Truth Check" in `docs/agent-instructions.md`.
 - `.gitignore`: local config, dependency folders, and build artifacts.
 

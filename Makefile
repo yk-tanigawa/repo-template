@@ -13,29 +13,60 @@ shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 # .env.local guard. git ignores .env.local, so nobody reviews it, yet make reads
 # it as make code and exports its variables to every recipe. Before including
 # it, scripts/check_env_local.sh checks that it holds only blank lines,
-# comments, and NAME=value settings whose names .env.local.example lists, with
-# values in the allowed character set. Anything else stops every target, dry
-# runs included. See "Environment Files" in docs/local-development.md.
+# comments, and NAME=value settings with values in the allowed character set.
+# Anything else stops every target, dry runs included. A setting whose name
+# .env.local.example does not list, such as one a newer branch added, is left
+# out with a warning: the script writes a copy of .env.local with those lines
+# blanked, and make includes the copy and deletes it. See "The .env.local
+# Format" in docs/local-development.md.
 # Only stdout is the verdict: a warning bash prints to stderr shows on the
 # terminal and does not decide it. BASH_ENV and SHELLOPTS are dropped so the
 # caller's shell setup cannot change the check or trace values in it.
+# make runs from the repository root and reads .env.local from the current
+# directory. The script and .env.local.example come from the Makefile's
+# directory. When that path has a space, as with make -f '/a b/Makefile',
+# MAKEFILE_LIST is several words. It may also start with makefiles read
+# earlier, from MAKEFILES or a wrapper that includes this one. So the path is
+# the longest tail of MAKEFILE_LIST, as written with its spaces, that starts
+# after a space and names a file.
 override ENV_LOCAL_GUARD_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+ifneq (1,$(words $(MAKEFILE_LIST)))
+override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(MAKEFILE_LIST)); while [ ! -f "$$f" ] && [[ $$f == *" "* ]]; do f="$${f#* }"; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"),$(ENV_LOCAL_GUARD_DIR))
+endif
 override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
-override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
+override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
 ifeq (,$(ENV_LOCAL_GUARD_OUT))
 $(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
 endif
-ifneq (OK,$(ENV_LOCAL_GUARD_OUT))
+ifeq (OK,$(ENV_LOCAL_GUARD_OUT))
+# Not atomic with the check, on purpose: who can edit .env.local can edit this.
+include .env.local
+else
+ifeq (UNLISTED,$(firstword $(ENV_LOCAL_GUARD_OUT)))
+# The copy is included and deleted only when it is what the script writes: a
+# regular file of yours, not a symlink, that mktemp named env_local.XXXXXX in
+# $TMPDIR or /tmp. Anything else, as from a broken or edited script, stops make
+# before it includes or deletes the named file.
+override ENV_LOCAL_GUARD_COPY := $(shell f=$(call shq,$(word 2,$(ENV_LOCAL_GUARD_OUT))); d="$${f%/*}"; [[ $$f =~ ^/[A-Za-z0-9_./-]+/env_local\.[A-Za-z0-9]{6}$$ ]] && { [ "$$d" = "$${TMPDIR:-/tmp}" ] || [ "$$d" = /tmp ]; } && [ -f "$$f" ] && [ ! -L "$$f" ] && [ -O "$$f" ] && printf '%s' "$$f")
+ifeq (,$(ENV_LOCAL_GUARD_COPY))
+$(error .env.local was not checked: the check script did not name a copy it writes: $(ENV_LOCAL_GUARD_OUT))
+endif
+$(warning warning: .env.local.example does not list the names on these .env.local lines, so make leaves them out: $(wordlist 3,$(words $(ENV_LOCAL_GUARD_OUT)),$(ENV_LOCAL_GUARD_OUT)). They may belong to a newer branch; see "The .env.local Format" in docs/local-development.md)
+# -include: the copy is deleted next, and make would otherwise stop when it
+# looks for a rule to remake an included file that no longer exists.
+-include $(ENV_LOCAL_GUARD_COPY)
+override ENV_LOCAL_GUARD_RM := $(shell rm -f -- $(call shq,$(ENV_LOCAL_GUARD_COPY)))
+else
 ifeq (line,$(firstword $(ENV_LOCAL_GUARD_OUT)))
-$(error .env.local is not plain settings: $(ENV_LOCAL_GUARD_OUT). It may hold only blank lines, $(ENV_LOCAL_GUARD_HASH) comments, and NAME=value lines whose NAME .env.local.example lists; see "Environment Files" in docs/local-development.md)
+$(error .env.local is not plain settings: $(ENV_LOCAL_GUARD_OUT). It may hold only blank lines, $(ENV_LOCAL_GUARD_HASH) comments, and NAME=value lines with a plain = and an allowed value; see "The .env.local Format" in docs/local-development.md)
 endif
 $(error .env.local was not checked: $(ENV_LOCAL_GUARD_OUT))
 endif
-include .env.local
+endif
 export
 endif
-unexport SHQ_NEWLINE shq ENV_LOCAL_GUARD_DIR ENV_LOCAL_GUARD_HASH ENV_LOCAL_GUARD_OUT
+unexport SHQ_NEWLINE shq ENV_LOCAL_GUARD_DIR ENV_LOCAL_GUARD_HASH ENV_LOCAL_GUARD_OUT ENV_LOCAL_GUARD_COPY ENV_LOCAL_GUARD_RM
 
 EXTERNAL_DATA_ROOT ?= $(PROJECT_EXTERNAL_DATA_ROOT)
 PROJECT_RELATED_REPOS ?=
@@ -47,9 +78,13 @@ LINT_SHELLCHECK ?= shellcheck
 LINT_RUFF ?= ruff
 SSOT_CHECK ?= scripts/ssot_check.py
 SSOT_CHECK_ARGS ?=
+RUN_PYTEST ?= scripts/run_pytest.sh
+PYTEST_WORKERS ?= 4
+PYTEST_ARGS ?=
 
 .PHONY: help setup setup-data setup-related-repos install dev build test lint format clean git-cleanup check-git-cleanup
 .PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup check-env-local check-ssot
+.PHONY: pytest pytest-all check-pytest
 
 help:
 	@echo "Available commands:"
@@ -59,7 +94,10 @@ help:
 	@echo "  make install  - Install project dependencies"
 	@echo "  make dev      - Start local preview or development server"
 	@echo "  make build    - Build or render the project"
-	@echo "  make test     - Run tests"
+	@echo "  make test     - Run the self-tests below and make pytest"
+	@echo "  make pytest   - Routine pytest run: skips tests marked slow; PYTEST_WORKERS=<n> xdist workers"
+	@echo "                 (default 4; one process without pytest-xdist); PYTEST_ARGS='<args>' passes more"
+	@echo "  make pytest-all - Full pytest run, slow tests included; run before a merge or release"
 	@echo "  make lint     - Run shellcheck and ruff on tracked scripts (a missing tool is skipped;"
 	@echo "                 LINT_SKIP='shellcheck ruff' skips installed ones)"
 	@echo "  make format   - Apply formatting"
@@ -72,6 +110,7 @@ help:
 	@echo "  make check-post-image-assets - Self-test scripts/post_image_assets.sh"
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
+	@echo "  make check-pytest - Self-test scripts/run_pytest.sh"
 	@echo "  make check-env-local - Self-test scripts/check_env_local.sh, the .env.local guard"
 	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
 	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
@@ -178,8 +217,22 @@ dev:
 build:
 	@echo "Replace with project-specific build or render command"
 
-test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-env-local check-ssot
+test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-env-local check-ssot check-pytest pytest
 	@echo "Replace with project-specific test command"
+
+# Routine and full pytest runs. scripts/run_pytest.sh adds -m "not slow" to the
+# routine run, adds -n $(PYTEST_WORKERS) --dist loadfile when pytest-xdist is
+# installed, and skips with a SKIP line when tests/ has no test files; with test
+# files, a missing pytest fails. See "Keeping the Test Suite Fast" in
+# docs/testing-guide.md.
+pytest:
+	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) PYTEST_WORKERS=$(call shq,$(PYTEST_WORKERS)) bash "$(RUN_PYTEST)" $(PYTEST_ARGS)
+
+pytest-all:
+	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) PYTEST_WORKERS=$(call shq,$(PYTEST_WORKERS)) bash "$(RUN_PYTEST)" --all $(PYTEST_ARGS)
+
+check-pytest:
+	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) bash "$(RUN_PYTEST)" --self-test
 
 lint:
 	@LINT_SKIP=$(call shq,$(LINT_SKIP)) LINT_SHELLCHECK=$(call shq,$(LINT_SHELLCHECK)) LINT_RUFF=$(call shq,$(LINT_RUFF)) bash scripts/lint.sh

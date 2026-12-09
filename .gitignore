@@ -31,4 +31,8 @@
 /_data
 /_data/
 
+# Python bytecode and the pytest cache, written by `make pytest`.
+__pycache__/
+/.pytest_cache/
+
 # Project-specific generated outputs (add after adoption):
