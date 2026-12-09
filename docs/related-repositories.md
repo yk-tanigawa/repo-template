@@ -25,7 +25,7 @@ Use one `PROJECT_RELATED_REPOS` entry per related clone. The entry format is `li
 
 For each related repository:
 
-1. Add a commented variable to `.env.local.example`, with a trailing comment that starts with `# path`, such as `# PROJECT_EXAMPLE_REPO=  # path to a related repository clone`. `make` refuses a `.env.local` setting whose name the example does not list (see "The .env.local Format" in `docs/local-development.md`).
+1. Add a commented variable to `.env.local.example`, with a trailing comment that starts with `# path`, such as `# PROJECT_EXAMPLE_REPO=  # path to a related repository clone`. `make` leaves out, with a warning, a `.env.local` setting whose name the example does not list (see "The .env.local Format" in `docs/local-development.md`).
 2. Add or update `PROJECT_RELATED_REPOS` in `.env.local.example`.
 3. Add the real clone path to `.env.local`.
 4. Run `make setup` to create or refresh the local symlink under `_repos/`. In a new git worktree, run `make worktree-setup` instead: it copies `.env.local` from the main worktree first (see "Working in a Git Worktree" in `docs/local-development.md`).

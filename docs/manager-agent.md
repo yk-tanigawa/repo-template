@@ -76,7 +76,7 @@ Assume the subagent has not seen the conversation. The prompt states:
 - **Files:** which files to read and change, and where to work: a branch, a worktree, or a scratch directory.
 - **Deliverables and check:** what the task must produce and how the manager will check it (see "Declare Deliverables and Checks").
 - **What not to touch:** other clones or worktrees, files another agent is editing, and shared state.
-- **Validation:** the `make` targets to run.
+- **Validation:** the `make` targets to run, with `SSOT_MEMORY_DIR=` on the `make test` command line (see "Agent memory" in `docs/agent-instructions.md`).
 - **Outward actions:** the actions it may take that others can see, if any (see below).
 - **Report:** files changed, commits, validation results, decisions for the person, and anything skipped or unconfirmed, following "Reporting What Was Done" in `docs/integrity.md`.
 

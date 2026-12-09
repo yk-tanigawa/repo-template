@@ -13,29 +13,60 @@ shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 # .env.local guard. git ignores .env.local, so nobody reviews it, yet make reads
 # it as make code and exports its variables to every recipe. Before including
 # it, scripts/check_env_local.sh checks that it holds only blank lines,
-# comments, and NAME=value settings whose names .env.local.example lists, with
-# values in the allowed character set. Anything else stops every target, dry
-# runs included. See "Environment Files" in docs/local-development.md.
+# comments, and NAME=value settings with values in the allowed character set.
+# Anything else stops every target, dry runs included. A setting whose name
+# .env.local.example does not list, such as one a newer branch added, is left
+# out with a warning: the script writes a copy of .env.local with those lines
+# blanked, and make includes the copy and deletes it. See "The .env.local
+# Format" in docs/local-development.md.
 # Only stdout is the verdict: a warning bash prints to stderr shows on the
 # terminal and does not decide it. BASH_ENV and SHELLOPTS are dropped so the
 # caller's shell setup cannot change the check or trace values in it.
+# make runs from the repository root and reads .env.local from the current
+# directory. The script and .env.local.example come from the Makefile's
+# directory. When that path has a space, as with make -f '/a b/Makefile',
+# MAKEFILE_LIST is several words. It may also start with makefiles read
+# earlier, from MAKEFILES or a wrapper that includes this one. So the path is
+# the longest tail of MAKEFILE_LIST, as written with its spaces, that starts
+# after a space and names a file.
 override ENV_LOCAL_GUARD_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+ifneq (1,$(words $(MAKEFILE_LIST)))
+override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(MAKEFILE_LIST)); while [ ! -f "$$f" ] && [[ $$f == *" "* ]]; do f="$${f#* }"; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"),$(ENV_LOCAL_GUARD_DIR))
+endif
 override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
-override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
+override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
 ifeq (,$(ENV_LOCAL_GUARD_OUT))
 $(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
 endif
-ifneq (OK,$(ENV_LOCAL_GUARD_OUT))
+ifeq (OK,$(ENV_LOCAL_GUARD_OUT))
+# Not atomic with the check, on purpose: who can edit .env.local can edit this.
+include .env.local
+else
+ifeq (UNLISTED,$(firstword $(ENV_LOCAL_GUARD_OUT)))
+# The copy is included and deleted only when it is what the script writes: a
+# regular file of yours, not a symlink, that mktemp named env_local.XXXXXX in
+# $TMPDIR or /tmp. Anything else, as from a broken or edited script, stops make
+# before it includes or deletes the named file.
+override ENV_LOCAL_GUARD_COPY := $(shell f=$(call shq,$(word 2,$(ENV_LOCAL_GUARD_OUT))); d="$${f%/*}"; [[ $$f =~ ^/[A-Za-z0-9_./-]+/env_local\.[A-Za-z0-9]{6}$$ ]] && { [ "$$d" = "$${TMPDIR:-/tmp}" ] || [ "$$d" = /tmp ]; } && [ -f "$$f" ] && [ ! -L "$$f" ] && [ -O "$$f" ] && printf '%s' "$$f")
+ifeq (,$(ENV_LOCAL_GUARD_COPY))
+$(error .env.local was not checked: the check script did not name a copy it writes: $(ENV_LOCAL_GUARD_OUT))
+endif
+$(warning warning: .env.local.example does not list the names on these .env.local lines, so make leaves them out: $(wordlist 3,$(words $(ENV_LOCAL_GUARD_OUT)),$(ENV_LOCAL_GUARD_OUT)). They may belong to a newer branch; see "The .env.local Format" in docs/local-development.md)
+# -include: the copy is deleted next, and make would otherwise stop when it
+# looks for a rule to remake an included file that no longer exists.
+-include $(ENV_LOCAL_GUARD_COPY)
+override ENV_LOCAL_GUARD_RM := $(shell rm -f -- $(call shq,$(ENV_LOCAL_GUARD_COPY)))
+else
 ifeq (line,$(firstword $(ENV_LOCAL_GUARD_OUT)))
-$(error .env.local is not plain settings: $(ENV_LOCAL_GUARD_OUT). It may hold only blank lines, $(ENV_LOCAL_GUARD_HASH) comments, and NAME=value lines whose NAME .env.local.example lists; see "Environment Files" in docs/local-development.md)
+$(error .env.local is not plain settings: $(ENV_LOCAL_GUARD_OUT). It may hold only blank lines, $(ENV_LOCAL_GUARD_HASH) comments, and NAME=value lines with a plain = and an allowed value; see "The .env.local Format" in docs/local-development.md)
 endif
 $(error .env.local was not checked: $(ENV_LOCAL_GUARD_OUT))
 endif
-include .env.local
+endif
 export
 endif
-unexport SHQ_NEWLINE shq ENV_LOCAL_GUARD_DIR ENV_LOCAL_GUARD_HASH ENV_LOCAL_GUARD_OUT
+unexport SHQ_NEWLINE shq ENV_LOCAL_GUARD_DIR ENV_LOCAL_GUARD_HASH ENV_LOCAL_GUARD_OUT ENV_LOCAL_GUARD_COPY ENV_LOCAL_GUARD_RM
 
 EXTERNAL_DATA_ROOT ?= $(PROJECT_EXTERNAL_DATA_ROOT)
 PROJECT_RELATED_REPOS ?=
