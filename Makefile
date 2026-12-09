@@ -78,9 +78,13 @@ LINT_SHELLCHECK ?= shellcheck
 LINT_RUFF ?= ruff
 SSOT_CHECK ?= scripts/ssot_check.py
 SSOT_CHECK_ARGS ?=
+RUN_PYTEST ?= scripts/run_pytest.sh
+PYTEST_WORKERS ?= 4
+PYTEST_ARGS ?=
 
 .PHONY: help setup setup-data setup-related-repos install dev build test lint format clean git-cleanup check-git-cleanup
 .PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup check-env-local check-ssot
+.PHONY: pytest pytest-all check-pytest
 
 help:
 	@echo "Available commands:"
@@ -90,7 +94,10 @@ help:
 	@echo "  make install  - Install project dependencies"
 	@echo "  make dev      - Start local preview or development server"
 	@echo "  make build    - Build or render the project"
-	@echo "  make test     - Run tests"
+	@echo "  make test     - Run the self-tests below and make pytest"
+	@echo "  make pytest   - Routine pytest run: skips tests marked slow; PYTEST_WORKERS=<n> xdist workers"
+	@echo "                 (default 4; one process without pytest-xdist); PYTEST_ARGS='<args>' passes more"
+	@echo "  make pytest-all - Full pytest run, slow tests included; run before a merge or release"
 	@echo "  make lint     - Run shellcheck and ruff on tracked scripts (a missing tool is skipped;"
 	@echo "                 LINT_SKIP='shellcheck ruff' skips installed ones)"
 	@echo "  make format   - Apply formatting"
@@ -103,6 +110,7 @@ help:
 	@echo "  make check-post-image-assets - Self-test scripts/post_image_assets.sh"
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
+	@echo "  make check-pytest - Self-test scripts/run_pytest.sh"
 	@echo "  make check-env-local - Self-test scripts/check_env_local.sh, the .env.local guard"
 	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
 	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
@@ -209,8 +217,22 @@ dev:
 build:
 	@echo "Replace with project-specific build or render command"
 
-test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-env-local check-ssot
+test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-env-local check-ssot check-pytest pytest
 	@echo "Replace with project-specific test command"
+
+# Routine and full pytest runs. scripts/run_pytest.sh adds -m "not slow" to the
+# routine run, adds -n $(PYTEST_WORKERS) --dist loadfile when pytest-xdist is
+# installed, and skips with a SKIP line when tests/ has no test files; with test
+# files, a missing pytest fails. See "Keeping the Test Suite Fast" in
+# docs/testing-guide.md.
+pytest:
+	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) PYTEST_WORKERS=$(call shq,$(PYTEST_WORKERS)) bash "$(RUN_PYTEST)" $(PYTEST_ARGS)
+
+pytest-all:
+	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) PYTEST_WORKERS=$(call shq,$(PYTEST_WORKERS)) bash "$(RUN_PYTEST)" --all $(PYTEST_ARGS)
+
+check-pytest:
+	@PROJECT_PYTHON=$(call shq,$(PROJECT_PYTHON)) bash "$(RUN_PYTEST)" --self-test
 
 lint:
 	@LINT_SKIP=$(call shq,$(LINT_SKIP)) LINT_SHELLCHECK=$(call shq,$(LINT_SHELLCHECK)) LINT_RUFF=$(call shq,$(LINT_RUFF)) bash scripts/lint.sh
