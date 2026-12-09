@@ -80,6 +80,11 @@ run() {
         return 0
     fi
 
+    # Set before Python starts, so a library that a pytest plugin imports
+    # before tests/conftest.py also sees them. A value already set is kept.
+    : "${OPENBLAS_NUM_THREADS:=1}" "${OMP_NUM_THREADS:=1}" "${MKL_NUM_THREADS:=1}"
+    export OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS
+
     local args=()
     [ "$all" = 1 ] || args+=(-m "not slow")
     if [ "$workers" = 0 ] || xdist_disabled "$@"; then
@@ -108,8 +113,8 @@ self_test() {
     mkdir -p "$stubs" "$tmp/empty"
 
     # A stub interpreter: `-c 'import X'` succeeds when X is in STUB_MODULES;
-    # `-m pytest ...` records its arguments, one per line, and exits with
-    # STUB_EXIT (default 0).
+    # `-m pytest ...` records its arguments, one per line, and the thread
+    # variables it was started with, and exits with STUB_EXIT (default 0).
     cat > "$stubs/stubpy" <<'EOF'
 #!/bin/bash
 if [ "$1" = -c ]; then
@@ -119,6 +124,7 @@ if [ "$1" = -c ]; then
 fi
 shift 2
 printf '%s\n' "$@" > "$STUB_LOG"
+echo "${OPENBLAS_NUM_THREADS-unset} ${OMP_NUM_THREADS-unset} ${MKL_NUM_THREADS-unset}" > "$STUB_LOG.env"
 exit "${STUB_EXIT:-0}"
 EOF
     chmod +x "$stubs/stubpy"
@@ -140,7 +146,8 @@ EOF
         shift
         rm -f "$tmp/log"
         status=0
-        out="$(env PROJECT_PYTHON="$stubs/stubpy" STUB_LOG="$tmp/log" ${envs[@]+"${envs[@]}"} \
+        out="$(env -u OPENBLAS_NUM_THREADS -u OMP_NUM_THREADS -u MKL_NUM_THREADS -u PYTEST_ADDOPTS \
+            PROJECT_PYTHON="$stubs/stubpy" STUB_LOG="$tmp/log" ${envs[@]+"${envs[@]}"} \
             bash "$0" "$@" 2>&1)" || status=$?
     }
     logged() { [ -f "$tmp/log" ] && [ "$(paste -sd' ' "$tmp/log")" = "$1" ]; }
@@ -149,6 +156,11 @@ EOF
     stub STUB_MODULES="pytest xdist" --
     check "routine run with xdist" logged "-m not slow -n 4 --dist loadfile"
     check "routine run exits 0" [ "$status" = 0 ]
+
+    check "thread variables default to 1" [ "$(cat "$tmp/log.env")" = "1 1 1" ]
+
+    stub STUB_MODULES="pytest xdist" OMP_NUM_THREADS=3 --
+    check "a thread variable already set is kept" [ "$(cat "$tmp/log.env")" = "1 3 1" ]
 
     stub STUB_MODULES="pytest xdist" -- --all
     check "full run has no -m" logged "-n 4 --dist loadfile"
@@ -224,15 +236,29 @@ EOF
         mkdir -p "$proj/tests"
         cp "$conftest" "$proj/tests/conftest.py"
         cp "$ini" "$proj/pytest.ini"
+        # A plugin that -p loads before tests/conftest.py records the thread
+        # variables, as a library imported by such a plugin would see them.
+        cat > "$proj/early_plugin.py" <<'EOF'
+import os
+
+NAMES = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+EARLY = {name: os.environ.get(name) for name in NAMES}
+EOF
         cat > "$proj/tests/test_fixture.py" <<'EOF'
 import os
 
 import pytest
+from early_plugin import EARLY, NAMES
 
 
 def test_threads():
-    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    for name in NAMES:
         assert os.environ[name] == os.environ.get("EXPECT_" + name, "1")
+
+
+def test_threads_before_conftest():
+    for name in NAMES:
+        assert EARLY[name] == os.environ.get("EXPECT_" + name, "1")
 
 
 @pytest.mark.slow
@@ -245,14 +271,15 @@ EOF
             shift
             status=0
             out="$(cd "$proj" && env -u OPENBLAS_NUM_THREADS -u OMP_NUM_THREADS -u MKL_NUM_THREADS \
+                -u PYTEST_ADDOPTS PYTHONPATH="$proj" \
                 PROJECT_PYTHON="$py" PYTEST_WORKERS=0 ${envs[@]+"${envs[@]}"} \
-                bash "$repo/scripts/run_pytest.sh" "$@" -p no:cacheprovider -W error::pytest.PytestUnknownMarkWarning 2>&1)" || status=$?
+                bash "$repo/scripts/run_pytest.sh" "$@" -p early_plugin -p no:cacheprovider -W error::pytest.PytestUnknownMarkWarning 2>&1)" || status=$?
         }
         real --
         check "routine run passes" [ "$status" = 0 ]
-        check "routine run deselects the slow test" grep -q "1 passed, 1 deselected" <<<"$out"
+        check "routine run deselects the slow test" grep -q "2 passed, 1 deselected" <<<"$out"
         real -- --all
-        check "full run runs both tests" grep -q "2 passed" <<<"$out"
+        check "full run runs all tests" grep -q "3 passed" <<<"$out"
         real OMP_NUM_THREADS=3 EXPECT_OMP_NUM_THREADS=3 -- --all
         check "a thread variable already set is kept" [ "$status" = 0 ]
         real OMP_NUM_THREADS=3 -- --all
@@ -260,12 +287,12 @@ EOF
         if "$py" -c 'import xdist' >/dev/null 2>&1; then
             real PYTEST_WORKERS=2 --
             # xdist does not report deselected tests in its summary line.
-            check "two xdist workers, routine run" grep -q "= 1 passed in" <<<"$out"
+            check "two xdist workers, routine run" grep -q "= 2 passed in" <<<"$out"
             real PYTEST_WORKERS=2 -- --all
-            check "two xdist workers, full run" grep -q "2 passed" <<<"$out"
+            check "two xdist workers, full run" grep -q "3 passed" <<<"$out"
             real PYTEST_WORKERS=2 -- --all -p no:xdist
             check "-p no:xdist with PYTEST_WORKERS=2 runs in one process" \
-                eval '[ "$status" = 0 ] && grep -q "2 passed" <<<"$out"'
+                eval '[ "$status" = 0 ] && grep -q "3 passed" <<<"$out"'
         else
             echo "  SKIP: xdist runs ($py has no pytest-xdist)"
         fi
