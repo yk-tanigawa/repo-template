@@ -52,7 +52,7 @@ Patterns 1, 3, and 4 are built into the template's pytest starter. Patterns 2 an
 
 Both runs go through `scripts/run_pytest.sh`, which runs `<python> -m pytest` with `PROJECT_PYTHON` from `.env.local`, or `python3` when it is unset. Add `pytest` and `pytest-xdist` to the project's dependencies (see "Software and Package Setup" in `docs/local-development.md`). `pytest-xdist` is optional. Without it, the runs use one process and print a `NOTE` line.
 
-The script skips with a `SKIP` line and exits 0 when `python3` is not found, when pytest is not installed, or when pytest collects no tests (pytest's exit code 5). This lets `make test` call `make pytest` on any machine, including the template itself, which has no tests yet. A project that requires its tests to run, for example in continuous integration, should check that the output has no `SKIP: pytest` line, or install pytest as part of `make install`.
+The script skips with a `SKIP` line and exits 0 only when `tests/` holds no test file, that is no file named `test_*.py` or `*_test.py`, pytest's default patterns, in `tests/` or a subdirectory. This lets `make test` call `make pytest` on any machine in a project with no tests yet, such as the template itself, whose `tests/` holds only `conftest.py`. Once `tests/` has a test file, a missing `python3` or pytest is an error, and so is a run in which pytest ran no tests (its exit code 5), for example after a `-k` that matches nothing, a routine run of a suite whose tests are all marked slow, or test files that pytest no longer collects. If the project sets `python_files` in `pytest.ini`, list the same patterns in `TEST_FILE_PATTERNS` in `scripts/run_pytest.sh`.
 
 `pytest.ini` sets `testpaths = tests`, so pytest collects from `tests/` and a bare `pytest` at the repository root does not walk the `_data/` and `_repos/` links. Extra arguments go through `PYTEST_ARGS`, such as `make pytest PYTEST_ARGS='-k parser -x'`. They come after the starter's own arguments, so a `-m` there replaces the routine `-m "not slow"`.
 
@@ -82,7 +82,7 @@ A tool such as `pytest-testmon` selects tests by the Python code they executed. 
 
 ### 3. Run in Parallel, One File per Worker
 
-With `pytest-xdist` installed, the starter adds `-n $(PYTEST_WORKERS) --dist loadfile`. `PYTEST_WORKERS` defaults to 4 and can be set in `.env.local` or on the command line. It takes a whole number, `auto` (one worker per physical CPU core), or `logical` (one per logical core). `PYTEST_WORKERS=0` runs in one process.
+With `pytest-xdist` installed, the starter adds `-n $(PYTEST_WORKERS) --dist loadfile`. `PYTEST_WORKERS` defaults to 4 and can be set in `.env.local` or on the command line. It takes a whole number, `auto` (one worker per physical CPU core), or `logical` (one per logical core). `PYTEST_WORKERS=0` runs in one process, which is the plain way to run without xdist, for example to debug with `--pdb`: `make pytest PYTEST_WORKERS=0 PYTEST_ARGS='--pdb'`. When the arguments or `PYTEST_ADDOPTS` turn xdist off with `-p no:xdist`, the starter also leaves out `-n` and `--dist`.
 
 `--dist loadfile` guarantees that all tests in a file run in the same worker. A module-scoped fixture is then built once per file. With the default `--dist load`, xdist sends each test to any free worker, so an expensive module-scoped fixture can be built again on several workers. `--dist loadscope` groups tests by module for test functions and by class for test methods. In one adopting project, an uncached routine run took 18 s with `loadfile`, 21 s with `loadscope`, and 44 s with `load`.
 
@@ -90,13 +90,13 @@ The trade-offs: each worker is a separate process that collects and runs its own
 
 ### 4. One Math-Library Thread per Process
 
-OpenBLAS, MKL, and OpenMP code can each start many threads. With four xdist workers, or a test that starts several subprocesses, each process starts its own threads and they compete for the cores. `tests/conftest.py` sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and `MKL_NUM_THREADS` to `1` unless the environment already sets them.
+OpenBLAS, MKL, and OpenMP code can each start many threads. With four xdist workers, or a test that starts several subprocesses, each process starts its own threads and they compete for the cores. `scripts/run_pytest.sh` exports `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and `MKL_NUM_THREADS` as `1` before it starts Python, and `tests/conftest.py` sets them the same way for a bare `pytest`. Both keep a value the environment already sets.
 
 - OpenBLAS reads `OPENBLAS_NUM_THREADS`, or `OMP_NUM_THREADS` when it is built with OpenMP, at startup.
 - MKL reads `MKL_NUM_THREADS` and `OMP_NUM_THREADS` at its first call, and its own variable takes precedence.
 - `OMP_NUM_THREADS` sets the thread count for OpenMP parallel regions in any OpenMP code.
 
-Because the libraries read the variables when they start, the variables must be set before the library loads. pytest loads `tests/conftest.py` as an initial conftest at startup, before it collects the test modules, so a library that a test module imports sees the setting, and subprocesses inherit it. A library loaded earlier, for example by an installed pytest plugin, which pytest loads before initial conftests, does not. In one adopting project, two concurrent runs of a numerical generator took 43 s with default threads and 9 s with one thread each, and the full suite went from 53 s to 31 s.
+Because the libraries read the variables when they start, the variables must be set before the library loads. pytest loads installed plugins before `tests/conftest.py`, and some plugins import a math library when they load: pytest-randomly, for example, imports numpy if it is installed, and numpy loads OpenBLAS. That is why `make pytest` sets the variables before Python starts. A bare `pytest` relies on the conftest, which pytest loads before it collects the test modules, so a library that a test module imports sees the setting, and subprocesses inherit it, but a library a plugin loaded earlier does not. For a bare `pytest`, set the variables in the shell. In one adopting project, two concurrent runs of a numerical generator took 43 s with default threads and 9 s with one thread each, and the full suite went from 53 s to 31 s.
 
 The trade-off: a single test that does heavy linear algebra runs slower with one thread. To give it more, set the variable in the environment, such as `OMP_NUM_THREADS=4 make pytest`, or use `threadpoolctl` inside that test.
 

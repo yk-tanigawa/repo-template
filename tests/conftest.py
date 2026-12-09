@@ -7,7 +7,10 @@ import os
 # pytest-xdist worker and every subprocess a test runs. One thread each keeps
 # them from competing for the cores. A value already in the environment wins.
 # This module is imported before the test modules, so the setting applies to
-# libraries the tests import, and subprocesses inherit it.
+# libraries the tests import, and subprocesses inherit it. It comes too late
+# for a library that a plugin imports first, such as numpy from pytest-randomly,
+# so scripts/run_pytest.sh also sets them before Python starts; this copy
+# covers a bare `pytest`.
 for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_name, "1")
 
