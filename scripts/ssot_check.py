@@ -535,8 +535,8 @@ class Doc:
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 QUOTE = r"[\"“]([^\"”\n]{2,80})[\"”]"
 PATH = r"`?((?:\.{0,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)`?"
-FWD_RE = re.compile(PATH + r",?\s*(?:\(\s*|(?:the\s+)?(?:section|heading)\s+)?((?:" + QUOTE + r"(?:,\s*|\s+and\s+|,\s+and\s+)?)+)")
-REV_RE = re.compile(r"((?:" + QUOTE + r"(?:,\s*|\s+and\s+|,\s+and\s+))*" + QUOTE + r")\s+(?:in|of|from)\s+" + PATH)
+FWD_RE = re.compile(PATH + r",?\s*(?:\(\s*|(?:the\s+)?(?:section|heading)\s+)?((?:" + QUOTE + r"(?:,\s+and\s+|\s+and\s+|,\s*)?)+)")
+REV_RE = re.compile(r"((?:" + QUOTE + r"(?:,\s+and\s+|\s+and\s+|,\s*))*" + QUOTE + r")\s+(?:in|of|from)\s+" + PATH)
 QUOTE_RE = re.compile(QUOTE)
 
 
@@ -1375,6 +1375,13 @@ def run_self_test():
             expect(False, "unknown config key is an error")
         except ConfigError:
             expect(True, "unknown config key is an error")
+
+        # Quoted-heading pointers that list three headings with a serial comma, in both forms.
+        serial = [("docs/x.md", h) for h in ("Alpha", "Beta", "Gamma")]
+        expect(section_pointers('See docs/x.md "Alpha", "Beta", and "Gamma".') == serial,
+               "forward pointer with a serial comma finds all three headings")
+        expect(section_pointers('See "Alpha", "Beta", and "Gamma" in docs/x.md.') == serial,
+               "reverse pointer with a serial comma finds all three headings")
 
         config = load_config(os.path.join(repo, "ssot.toml"))
         findings = Checker(repo, config, mem).run()
