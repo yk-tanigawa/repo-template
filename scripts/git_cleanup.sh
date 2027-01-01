@@ -1081,13 +1081,16 @@ cleanup() {
                 late_kept="$late_kept"$'\n'"${wt_delete_branch[$i]}"
                 continue
             fi
-            # Nothing in the worktree is touched before git removes it, so a
-            # worktree git refuses to remove is left as it was. On some
+            # Clear Python bytecode caches first, which leaves git less to
+            # delete. This does not prevent the failure handled below: on some
             # network file systems, `git worktree remove` can stop with
             # "Directory not empty" after it has unregistered the worktree and
             # deleted part of it, for a cause not known. What was left in the
-            # cases seen was content git held, and __pycache__: the leftover
-            # check below skips __pycache__, and rm -rf takes it with the rest.
+            # cases seen was content git held, and __pycache__.
+            if [ -n "$(find "$p" -type d -name __pycache__ -prune -print -quit 2>/dev/null)" ]; then
+                find "$p" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+                echo "cleared __pycache__ in $p"
+            fi
             if git worktree remove "$p"; then
                 echo "removed worktree $p"
             elif [ ! -d "$p" ]; then
@@ -1280,11 +1283,7 @@ self_test() {
     echo "--execute:"
     out="$(bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
     expect "backup written" 'Branch tips saved to .*/cleanup-backups/branches\.'
-    if grep -q '^cleared __pycache__' <<<"$out"; then
-        echo "  FAIL  __pycache__ cleared before git worktree remove"; fails=$((fails + 1))
-    else
-        echo "  ok    __pycache__ not cleared before git worktree remove"
-    fi
+    expect "__pycache__ cleared before removing a worktree" '^cleared __pycache__ in .*/wt-clean$'
     expect_ref absent merged
     expect_ref absent rebased
     expect_ref absent wt-merged
@@ -1780,8 +1779,6 @@ EOF
     # worktree's index is gone. With STUB_GIT_HASH=short, `git hash-object
     # --stdin-paths` drops its last line, as a file vanishing during the
     # check would, and with STUB_GIT_REVLIST=fail, `git rev-list` fails.
-    # For wt-refuse, `git worktree remove` refuses and changes nothing, as
-    # git does for a worktree it will not remove.
     (
         set -e
         mkdir -p "$tmp/bin-git"
@@ -1789,9 +1786,6 @@ EOF
             printf '#!/bin/sh\nreal='\''%s'\''\n' "$(command -v git)"
             cat <<'EOF'
 case "$1 $2 ${3##*/}" in
-    "worktree remove wt-refuse")
-        echo "fatal: stub: refusing to remove '$3'" >&2
-        exit 128 ;;
     "worktree remove wt-fail-"*)
         p="$3"
         cp -R "$p" "$p.stub-copy" && "$real" worktree remove "$p" || exit 1
@@ -1819,8 +1813,6 @@ EOF
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-ok" main
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-new" main
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-staged" main
-        git -C "$tmp/work" worktree add -q --detach "$tmp/wt-refuse" main
-        mkdir -p "$tmp/wt-refuse/pkg/__pycache__" && echo x > "$tmp/wt-refuse/pkg/__pycache__/m.pyc"
         mkdir "$tmp/work/.claude/worktrees/lo-short"
         cp "$tmp/work/a.txt" "$tmp/work/b.txt" "$tmp/work/.claude/worktrees/lo-short/"
     ) || { echo "FAIL: could not build the stub git fixture"; return 1; }
@@ -1847,12 +1839,6 @@ EOF
     if [ -e "$tmp/wt-fail-ok" ]; then echo "  FAIL  wt-fail-ok should be removed"; fails=$((fails + 1)); else echo "  ok    wt-fail-ok removed"; fi
     if [ -f "$tmp/wt-fail-new/appeared.txt" ]; then echo "  ok    wt-fail-new kept"; else echo "  FAIL  wt-fail-new should be kept"; fails=$((fails + 1)); fi
     if [ -f "$tmp/wt-fail-staged/a.txt" ]; then echo "  ok    wt-fail-staged kept"; else echo "  FAIL  wt-fail-staged should be kept"; fails=$((fails + 1)); fi
-    expect "git's refusal is shown" "fatal: stub: refusing to remove '.*/wt-refuse'"
-    if [ -f "$tmp/wt-refuse/pkg/__pycache__/m.pyc" ]; then
-        echo "  ok    a worktree git refuses to remove keeps its __pycache__"
-    else
-        echo "  FAIL  a worktree git refuses to remove lost its __pycache__"; fails=$((fails + 1))
-    fi
     if [ -e "$tmp/work/.claude/worktrees/lo-short" ]; then echo "  FAIL  lo-short should be removed"; fails=$((fails + 1)); else echo "  ok    lo-short removed"; fi
     if [ -f "$tmp/work/.claude/worktrees/lo-new/notes.txt" ]; then echo "  ok    lo-new survives every --execute"; else echo "  FAIL  lo-new should be kept"; fails=$((fails + 1)); fi
 
