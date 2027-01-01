@@ -535,16 +535,24 @@ class Doc:
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 QUOTE = r"[\"“]([^\"”\n]{2,80})[\"”]"
 PATH = r"`?((?:\.{0,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)`?"
-# Between two quoted headings of one list: "and" or "or", with or without a
-# comma before it, or a comma alone, then an optional "the". A quoted heading
-# always follows, so the regex backtracks to the alternative that reaches it
-# and the order of the alternatives does not matter.
-SEP = r"(?:(?:,\s*|\s+)(?:and|or)\s+|,\s*)(?:the\s+)?"
+
+
+def list_sep(words):
+    """Regex between two quoted headings of one list: one of words, with or
+    without a comma before it, or a comma alone, then an optional "the". A
+    quoted heading always follows, so the regex backtracks to the alternative
+    that reaches it and the order of the alternatives does not matter."""
+    return r"(?:(?:,\s*|\s+)(?:" + words + r")\s+|,\s*)(?:the\s+)?"
+
+
+# "or" joins headings only after a path: before one, as in
+# Say "Yes" or "No" in docs/x.md, it usually joins quoted values.
+FWD_SEP = list_sep("and|or")
+REV_SEP = list_sep("and")
 REV_TAIL = r"\s+(?:in|of|from)\s+" + PATH
-# A forward list ends before a heading that starts a reverse pointer to another file.
-FWD_ITEM = QUOTE + r"(?!" + REV_TAIL + r")"
-FWD_RE = re.compile(PATH + r",?\s*(?:\(\s*|(?:the\s+)?(?:section|heading)\s+)?(" + FWD_ITEM + r"(?:" + SEP + FWD_ITEM + r")*)")
-REV_RE = re.compile(r"((?:" + QUOTE + SEP + r")*" + QUOTE + r")" + REV_TAIL)
+FWD_RE = re.compile(PATH + r",?\s*(?:\(\s*|(?:the\s+)?(?:section|heading)\s+)?(" + QUOTE + r"(?:" + FWD_SEP + QUOTE + r")*)")
+REV_RE = re.compile(r"((?:" + QUOTE + REV_SEP + r")*" + QUOTE + r")" + REV_TAIL)
+REV_TAIL_RE = re.compile(REV_TAIL)
 QUOTE_RE = re.compile(QUOTE)
 
 
@@ -552,12 +560,20 @@ def section_pointers(text):
     """Quoted-heading pointers in text: list of (path, heading)."""
     found, forward = [], set()
     for m in FWD_RE.finditer(text):
-        for q in QUOTE_RE.finditer(text, m.start(2), m.end(2)):
-            forward.add(q.start())
+        quotes = list(QUOTE_RE.finditer(text, m.start(2), m.end(2)))
+        # A last heading followed by "in", "of" or "from" and a path starts a
+        # reverse pointer, as in docs/a.md "Alpha", and "Beta" in docs/b.md;
+        # a single heading stays with both paths, since either may be meant.
+        tail = REV_TAIL_RE.match(text, m.end(2))
+        if tail and len(quotes) > 1:
+            quotes, tail = quotes[:-1], None
+        for q in quotes:
+            if not tail:
+                forward.add(q.start())
             found.append((m.group(1), q.group(1)))
     for m in REV_RE.finditer(text):
         path = m.groups()[-1]
-        # A heading already in a forward list belongs to that list's path.
+        # A heading that a forward list keeps belongs to that list's path.
         for q in QUOTE_RE.finditer(text, m.start(1), m.end(1)):
             if q.start() not in forward:
                 found.append((path, q.group(1)))
@@ -1402,12 +1418,19 @@ def run_self_test():
                "forward pointer with no spaces after its commas finds all three headings")
         expect(pointers_are('See docs/x.md "Alpha", "Beta", or "Gamma".', *x3),
                'forward pointer with a list joined by "or" finds all three headings')
-        expect(pointers_are('See "Alpha", "Beta", or "Gamma" in docs/x.md.', *x3),
-               'reverse pointer with a list joined by "or" finds all three headings')
+        expect(pointers_are('Say "Yes" or "No" in docs/x.md.', ("docs/x.md", "No")),
+               'negative control: "or" does not join a reverse list, so only the quote before the path is a heading')
         expect(pointers_are('See docs/x.md "Alpha", "Beta", and the "Gamma" section.', *x3),
                'forward pointer whose last heading follows "and the" finds all three headings')
         expect(pointers_are('See docs/a.md "Alpha", and "Beta" in docs/b.md.', ("docs/a.md", "Alpha"), ("docs/b.md", "Beta")),
                "negative control: in a sentence with both forms, each heading belongs only to its own file")
+        expect(pointers_are('See docs/a.md "Alpha", "Beta", and "Gamma" in docs/b.md.',
+                            ("docs/a.md", "Alpha"), ("docs/a.md", "Beta"), ("docs/b.md", "Gamma")),
+               "in a sentence with both forms, only the last heading of the forward list goes to the reverse path")
+        expect(pointers_are('Follow docs/x.md "Nope" in README.md.', ("docs/x.md", "Nope"), ("README.md", "Nope")),
+               "a forward pointer with one heading before \"in\" and a path keeps both readings")
+        expect(pointers_are('See docs/x.md "Alpha" in SKILL.md files.', ("docs/x.md", "Alpha"), ("SKILL.md", "Alpha")),
+               "a forward pointer with one heading keeps its file when a non-canonical file name follows")
         expect(pointers_are('See docs/x.md "Alpha", order "Beta".', ("docs/x.md", "Alpha")),
                'negative control: a word that starts with "or" does not join a list')
         expect(pointers_are('See docs/x.md "Alpha" but not "Beta".', ("docs/x.md", "Alpha")),
