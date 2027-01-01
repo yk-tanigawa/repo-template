@@ -121,7 +121,8 @@ help:
 	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
 	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
 	@echo "  make merge-check PR=<n> - Before merging: the latest review record is at the head with verdict"
-	@echo "                    merge, and the branch contains its base (ALLOW_BEHIND=1 accepts one behind it)"
+	@echo "                    merge and a test line passed at the head, and the branch contains its base"
+	@echo "                    (ALLOW_BEHIND=1 accepts one behind it)"
 	@echo "  make check-merge-check - Self-test scripts/check_merge_ready.py with a stub gh"
 
 setup: setup-data setup-related-repos

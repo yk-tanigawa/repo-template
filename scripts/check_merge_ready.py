@@ -31,18 +31,32 @@ It reports the pull request not ready unless:
   verdict merge. A review record is a line that starts with
   "Independent review:", in the form
     Independent review: <who>, verdict merge|fix first, at <sha>; <summary>
-  with one verdict, followed by "," or the end of the field. The verdict
-  and the sha come before the first ";". The sha may be bare, in a code
-  span, or a Markdown link, and a sha of 7 or more characters matches the
-  head by prefix. Records count only in comments and submitted reviews
-  whose author GitHub marks OWNER, MEMBER, or COLLABORATOR, and not in
-  hidden (minimized) comments, pending or dismissed reviews, or the body;
-  a note says when such a record line was skipped. They are read in the
-  order they were posted, so a later record replaces an earlier one. A
-  record line that does not follow the form counts as the latest record
-  and is reported. Quoted ("> ") lines, fenced and indented code, and HTML
-  comments are skipped. The check confirms that a record exists and names
+  with one verdict, followed by "," or the end of the field. The line may
+  start with one heading marker (# to ######), bullet (-, *, +), or
+  numbered marker (1. or 1)), and emphasis markers. The verdict and the
+  sha come before the first ";". The sha may be bare, in a code span, or a
+  Markdown link, and a sha of 7 or more characters matches the head by
+  prefix. Records count only in comments and submitted reviews whose
+  author GitHub marks OWNER, MEMBER, or COLLABORATOR, and not in hidden
+  (minimized) comments, pending or dismissed reviews, or the body; a note
+  says when such a record line was skipped. They are read in the order
+  they were posted, so a later record replaces an earlier one. A record
+  line that does not follow the form counts as the latest record and is
+  reported. Quoted ("> ") lines, fenced and indented code, and HTML
+  comments are skipped; a "<!--" inside a code span on the same line does
+  not open a comment. The check confirms that a record exists and names
   the head; it cannot tell who reviewed.
+- test-line: the latest record has a test line that says passed at the
+  head. A test line is a line after the record line, in the same comment
+  or review and before any later record line there, in the form
+    <test targets>: passed at <sha>; <result>
+  with the status and the sha before the first ";", the same leading
+  markers and sha forms as a record, and the same skipped lines. Any
+  other status, such as "failed", does not count ("passed" in any case
+  does). One test line that says passed at the head is enough when there
+  are several. The targets and the text after the sha, such as known
+  failures, are not judged, and the check cannot prove the tests ran.
+  The "Allowed departures:" line is not read.
 
 When it is ready, it prints the merge command with the head it checked,
   gh pr merge N --merge --match-head-commit <sha>
@@ -76,23 +90,64 @@ COMPARE_JQ = "{status, ahead_by, behind_by, base_commit: {sha: .base_commit.sha}
 # Authors with write access, as GitHub marks them on a comment or review.
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
-# A record line starts with "Independent review:", after up to three spaces,
-# a list marker, or emphasis markers. Four spaces or a tab make it code.
-RECORD_START = re.compile(r"^ {0,3}(?:[-*+] +)?[*_]*Independent review[*_]*:", re.IGNORECASE)
+# What may come before a record or a test line: up to three spaces, then one
+# heading marker (# to ######), bullet (-, *, +), or numbered marker (1. or
+# 1)), each followed by a space. Four spaces or a tab make the line code, and
+# a ">" makes it a quote, so neither matches.
+LEAD = r"^ {0,3}(?:#{1,6} +|[-*+] +|[0-9]{1,9}[.)] +)?"
+# A record line starts with "Independent review:", after LEAD and emphasis markers.
+RECORD_START = re.compile(LEAD + r"[*_]*Independent review[*_]*:", re.IGNORECASE)
 # A sha, bare, in a code span, or as a Markdown link: [`1a2b3c4`](https://...)
 SHA = r"\[?`?([0-9a-fA-F]{7,40})`?\]?(?:\([^)\s]*\))?"
 AT_SHA = re.compile(r"\bat\s+" + SHA + r"(?![0-9A-Za-z])")
 # One verdict, then "," or the end of the field: "verdict merge|fix first" is malformed.
 VERDICT = re.compile(r"\bverdict:?\s+[*_`]*(merge|fix first)[*_`]*\s*(?:,|$)", re.IGNORECASE)
+# A test line: "<test targets>: <status> at <sha>", all before the first ";".
+# The targets hold no ":" or ";"; the status is whatever stands between the
+# ":" and "at <sha>", and only "passed" counts.
+TEST_LINE = re.compile(LEAD + r"(?P<targets>[^\s:;>][^:;]*?):\s*(?P<status>[^:;]*?)\s*\bat\s+"
+                       + SHA + r"(?![0-9A-Za-z])")
 FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# Markdown's backslash escapes: a backslash before one of these is not a code span's start.
+ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
 
 class GhError(Exception):
     """A failed or unreadable gh call."""
 
 
-def record_lines(text):
-    """Lines of Markdown text that start a record, outside code, quotes, and HTML comments."""
+def strip_comments(line, in_comment):
+    """(the part of line outside HTML comments, whether a comment is still open at its end).
+    A "<!--" inside a code span on the same line does not open a comment; a backtick
+    with no closing run of the same length on the line, or one after a backslash, is
+    plain text."""
+    kept, i = [], 0
+    while i < len(line):
+        if in_comment:
+            end = line.find("-->", i)
+            if end < 0:
+                break
+            i, in_comment = end + 3, False
+        elif line[i] == "\\" and line[i + 1:i + 2] in ESCAPABLE:
+            kept.append(line[i:i + 2])
+            i += 2
+        elif line[i] == "`":
+            run = re.match(r"`+", line[i:]).group(0)
+            close = re.compile(r"(?<!`)" + run + r"(?!`)").search(line, i + len(run))
+            end = close.end() if close else i + len(run)
+            kept.append(line[i:end])
+            i = end
+        elif line.startswith("<!--", i):
+            i, in_comment = i + 4, True
+        else:
+            kept.append(line[i])
+            i += 1
+    return "".join(kept), in_comment
+
+
+def visible_lines(text):
+    """The lines of Markdown text outside fenced code and HTML comments. Quoted and
+    indented lines are kept here; RECORD_START and TEST_LINE do not match them."""
     out = []
     fence = None  # the opening fence while inside a fenced code block
     in_comment = False
@@ -108,29 +163,25 @@ def record_lines(text):
             if opened and not (opened.group(1)[0] == "`" and "`" in line[opened.end():]):
                 fence = opened.group(1)
                 continue
-        kept = ""
-        rest = line
-        while rest:
-            if in_comment:
-                end = rest.find("-->")
-                if end < 0:
-                    rest = ""
-                else:
-                    rest, in_comment = rest[end + 3:], False
-            else:
-                start = rest.find("<!--")
-                if start < 0:
-                    kept, rest = kept + rest, ""
-                else:
-                    kept, rest, in_comment = kept + rest[:start], rest[start + 4:], True
-        if RECORD_START.match(kept):
-            out.append(kept)
+        kept, in_comment = strip_comments(line, in_comment)
+        out.append(kept)
     return out
 
 
+def test_line(line):
+    """(sha, status) when line is a test line, else None. status is lower case, without
+    emphasis or code markers."""
+    m = TEST_LINE.match(line)
+    if not m or m.group("targets").strip("*_` ").lower().startswith("allowed departures"):
+        return None
+    return m.group(3).lower(), m.group("status").strip("*_` ").lower()
+
+
 def review_records(pr):
-    """(records, skipped). records are (line, sha or None, verdict or None), oldest first;
-    skipped names the record lines that do not count, and why."""
+    """(records, skipped). records are (line, sha or None, verdict or None, tests), oldest
+    first, where tests are the (sha, status) of the test lines after the record line and
+    before the next one in the same post; skipped names the record lines that do not
+    count, and why."""
     posts = []
     for c in pr.get("comments") or []:
         c = c or {}
@@ -149,16 +200,25 @@ def review_records(pr):
     posts.insert(0, ("", pr.get("body") or "", "in the body"))
     records, skipped = [], []
     for _, text, why in posts:
-        for line in record_lines(text):
-            if why:
-                skipped.append(why)
-                continue
-            field = line.split(";", 1)[0]
-            sha = AT_SHA.search(field)
-            verdict = VERDICT.search(field)
-            records.append((line.strip(),
-                            sha.group(1).lower() if sha else None,
-                            verdict.group(1).lower() if verdict else None))
+        tests = None  # the test lines of the post's latest counted record
+        for line in visible_lines(text):
+            if RECORD_START.match(line):
+                tests = None
+                if why:
+                    skipped.append(why)
+                    continue
+                field = line.split(";", 1)[0]
+                sha = AT_SHA.search(field)
+                verdict = VERDICT.search(field)
+                tests = []
+                records.append((line.strip(),
+                                sha.group(1).lower() if sha else None,
+                                verdict.group(1).lower() if verdict else None,
+                                tests))
+            elif tests is not None:
+                found = test_line(line)
+                if found:
+                    tests.append(found)
     return records, skipped
 
 
@@ -218,7 +278,7 @@ def check(pr, compare, default_branch, base_prs=(), allow_behind=False):
     if not records:
         findings.append(("review-record", "no review record in a comment or review"))
     else:
-        line, sha, verdict = records[-1]  # the latest record wins
+        line, sha, verdict, tests = records[-1]  # the latest record wins
         if sha is None or verdict is None:
             findings.append(("review-record",
                              "the latest review record does not follow the form "
@@ -234,6 +294,18 @@ def check(pr, compare, default_branch, base_prs=(), allow_behind=False):
                                  f"the latest review record is at {sha}, not at the head "
                                  f"{head[:12]}; have the reviewer check the head, or follow the "
                                  f"rebase rule, and record the head sha"))
+            if not tests:
+                findings.append(("test-line",
+                                 "the latest review record has no test line after it in the "
+                                 "same comment or review, in the form '<test targets>: passed "
+                                 f"at {head[:7]}; <result>'"))
+            elif not any(status == "passed" and at_head(t_sha, head) for t_sha, status in tests):
+                said = ", ".join(f"'{status} at {t_sha}'" for t_sha, status in tests)
+                findings.append(("test-line",
+                                 f"the test line{'' if len(tests) == 1 else 's'} of the latest "
+                                 f"review record say{'s' if len(tests) == 1 else ''} {said}, "
+                                 f"not 'passed at {head[:7]}'; run the test targets at the "
+                                 f"head and record them"))
     return findings, notes
 
 
@@ -430,6 +502,9 @@ def self_test():
         ready = "ready to merge into main at " + HEAD[:12]
         merge_cmd = f"gh pr merge 7 --merge --match-head-commit {HEAD}"
         malformed = "does not follow the form"
+        rec = f"Independent review: x, verdict merge, at {HEAD[:7]}; ok"
+        tested = f"make test: passed at {HEAD[:7]}; all passed"
+        no_test = "has no test line"
 
         # The three checks.
         run("a merge record at the head is ready, with the merge command", _pr(_record()),
@@ -489,10 +564,10 @@ def self_test():
 
         # The form of a record.
         run("a full sha, a code span, and a link all match the head",
-            _pr("Independent review: x, verdict merge, at " + HEAD + "; ok",
-                "Independent review: x, verdict merge, at `" + HEAD[:10] + "`; ok",
+            _pr("Independent review: x, verdict merge, at " + HEAD + "; ok\n" + tested,
+                "Independent review: x, verdict merge, at `" + HEAD[:10] + "`; ok\n" + tested,
                 f"- **Independent review:** x, verdict **merge**, at [`{HEAD[:7]}`]"
-                f"(https://example.com/commit/{HEAD}); ok"),
+                f"(https://example.com/commit/{HEAD}); ok\n{tested}"),
             _cmp(), want=[ready])
         run("a six-character sha does not follow the form",
             _pr("Independent review: x, verdict merge, at " + HEAD[:6] + "; ok"), _cmp(),
@@ -510,7 +585,7 @@ def self_test():
             _pr(f"Independent review: x, verdict merge after fixes, at {HEAD[:7]}; ok"),
             _cmp(), want_status=1, want=[malformed])
         run("a verdict at the end of the field follows the form",
-            _pr(f"Independent review: x, at {HEAD[:7]}, verdict merge; ok"), _cmp(),
+            _pr(f"Independent review: x, at {HEAD[:7]}, verdict merge; ok\n{tested}"), _cmp(),
             want=[ready])
         run("quoted lines, code, HTML comments, and mid-line mentions are not records",
             _pr(_record(sha=OLD[:7]),
@@ -530,6 +605,65 @@ def self_test():
             _pr(_record("fix first"),
                 f"<!-- note -->\n```\ncode\n```\n~~~\n```\n~~~\n{_record()}"),
             _cmp(), want=[ready])
+
+        # Headings, list items, and code spans around a record.
+        for marker in ("# ", "## ", "###### ", "- ", "* ", "+ ", "1. ", "12) "):
+            run(f"a record after a {marker.strip()!r} marker counts",
+                _pr(_record("fix first"), f"{marker}{rec}\n{tested}"), _cmp(), want=[ready])
+        run("a heading or list record in a quote, a fence, or a comment is still skipped",
+            _pr(_record(sha=OLD[:7]),
+                f"> ## {rec}\n> {tested}",
+                f"> 1. {rec}\n> {tested}",
+                f"```\n## {rec}\n{tested}\n```",
+                f"<!--\n- {rec}\n{tested}\n-->"),
+            _cmp(), want_status=1, want=[f"is at {OLD[:7]}"])
+        run("seven # marks are not a heading, so the line is not a record",
+            _pr(_record(sha=OLD[:7]), f"####### {rec}\n{tested}"), _cmp(), want_status=1,
+            want=[f"is at {OLD[:7]}"])
+        run("a <!-- in a code span does not open a comment",
+            _pr(_record("fix first"),
+                f"Never leave a `<!--` open; ``a `<!--` b`` is code too.\n{rec}\n{tested}"),
+            _cmp(), want=[ready])
+        run("a <!-- after an unclosed backtick or an escaped one still opens a comment",
+            _pr(_record(sha=OLD[:7]),
+                f"An open ` then <!-- hides\n{rec}\n{tested}\n-->",
+                f"An escaped \\`<!-- ` hides\n{rec}\n{tested}\n-->"),
+            _cmp(), want_status=1, want=[f"is at {OLD[:7]}"])
+
+        # The test line.
+        run("a test line that says passed at the head is ready",
+            _pr(f"{rec}\nmake test, make pytest-all: passed at {HEAD[:7]}; 46 passed"), _cmp(),
+            want=[ready])
+        run("a test line at an old sha is not ready",
+            _pr(f"{rec}\nmake test: passed at {OLD[:7]}; all passed"), _cmp(), want_status=1,
+            want=["test line", f"passed at {OLD[:7]}", "not ready"], not_want=[merge_cmd])
+        run("a record with no test line is not ready", _pr(rec), _cmp(), want_status=1,
+            want=["[test-line]", no_test, "not ready"], not_want=[merge_cmd])
+        run("a test line that says failed is not ready",
+            _pr(f"{rec}\nmake test: failed at {HEAD[:7]}; 2 failed"), _cmp(), want_status=1,
+            want=["[test-line]", f"failed at {HEAD[:7]}", "not ready"])
+        run("a test line in a different comment than the record is not ready",
+            _pr(rec, tested), _cmp(), want_status=1, want=[no_test])
+        run("a test line before the record line is not the record's",
+            _pr(f"{tested}\n{rec}"), _cmp(), want_status=1, want=[no_test])
+        run("an earlier record's test line does not carry over to a later record",
+            _pr(f"{rec}\n{tested}", rec), _cmp(), want_status=1, want=[no_test])
+        run("a test line in a quote, a fence, or a comment does not count",
+            _pr(f"{rec}\n> {tested}\n```\n{tested}\n```\n<!-- {tested} -->\n    {tested}"),
+            _cmp(), want_status=1, want=[no_test])
+        run("one test line at the head among several is enough",
+            _pr(f"{rec}\nmake pytest-all: failed at {OLD[:7]}; 1 failed\n"
+                f"make test, make pytest-all: passed at {HEAD[:7]}; 1 known failure"),
+            _cmp(), want=[ready])
+        run("a test line may say PASSED, list its targets in code, and link its sha",
+            _pr(f"{rec}\n- `make test`: **PASSED** at [`{HEAD[:9]}`]"
+                f"(https://example.com/commit/{HEAD}); ok"), _cmp(), want=[ready])
+        run("a test line with a six-character sha is not at the head",
+            _pr(f"{rec}\nmake test: passed at {HEAD[:6]}; ok"), _cmp(), want_status=1,
+            not_want=[merge_cmd])
+        run("a passed after the first semicolon does not make a test line",
+            _pr(f"{rec}\nmake test: ran; passed at {HEAD[:7]}"), _cmp(), want_status=1,
+            not_want=[merge_cmd])
 
         # Stacked pull requests.
         lower = {"number": 6, "state": "OPEN", "headRefName": "feat/lower-step",
