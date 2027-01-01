@@ -55,6 +55,8 @@ Run `make` from the repository root. `make` reads `.env.local` from the current 
 
 `make check-env-local` runs the checker's self-test, which covers each refused form, unlisted names, both value classes, path values that end in spaces, the warning for other values that end in spaces, before a comment or at the end of the line, printed once by a recursive make, `.env.local.example` checking against itself, and hostile `.env.local` files run through a throwaway copy of `Makefile` with the project's self-test roles. `make test` runs it.
 
+A proposal to stop including `.env.local` and read it through a loader instead, not yet in effect, is in `docs/env-local-loader.md` (#43).
+
 ## Related Repositories
 
 When a project needs local context from another repository, expose that clone through an ignored `_repos/[repo-name]` symlink and document its machine-specific path with a variable in `.env.local.example`. The template keeps `_repos/README.md` tracked so fresh clones have the directory and its local-use guidance, while all local symlinks under `_repos/` remain ignored.
