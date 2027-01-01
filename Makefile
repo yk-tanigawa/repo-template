@@ -12,7 +12,7 @@ shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 
 # .env.local guard. git ignores .env.local, so nobody reviews it, yet make reads
 # it as make code and exports its variables to every recipe. Before including
-# it, scripts/check_env_local.sh checks that it holds only blank lines,
+# it, scripts/env_local.sh checks that it holds only blank lines,
 # comments, and NAME=value settings with values in the allowed character set.
 # Anything else stops every target, dry runs included. A setting whose name
 # .env.local.example does not list, such as one a newer branch added, is left
@@ -35,9 +35,9 @@ override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(MAKEFILE_LIST)); whi
 endif
 override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
-override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),1) /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
+override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),1) /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
 ifeq (,$(ENV_LOCAL_GUARD_OUT))
-$(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
+$(error .env.local was not checked: scripts/env_local.sh is missing or broken, as it printed nothing)
 endif
 ifeq (OK,$(ENV_LOCAL_GUARD_OUT))
 # Not atomic with the check, on purpose: who can edit .env.local can edit this.
@@ -117,7 +117,7 @@ help:
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
 	@echo "  make check-pytest - Self-test scripts/run_pytest.sh"
-	@echo "  make check-env-local - Self-test scripts/check_env_local.sh, the .env.local guard"
+	@echo "  make check-env-local - Self-test scripts/env_local.sh, the .env.local guard"
 	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
 	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
 	@echo "  make merge-check PR=<n> - Before merging: the latest review record is at the head with verdict"
@@ -250,7 +250,7 @@ check-lint:
 	@LINT_SHELLCHECK=$(call shq,$(LINT_SHELLCHECK)) LINT_RUFF=$(call shq,$(LINT_RUFF)) bash scripts/lint.sh --self-test
 
 check-env-local:
-	@bash scripts/check_env_local.sh --self-test
+	@bash scripts/env_local.sh --self-test
 
 format:
 	@echo "Replace with project-specific format command"

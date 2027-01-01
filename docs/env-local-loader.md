@@ -8,7 +8,7 @@ The maintainer's decision on this design, approval or changes to any of the five
 
 `Makefile` reads `.env.local` with `include`, so make parses a file that git ignores and nobody reviews as make code. Most of the recent `.env.local` work follows from that choice:
 
-- #28 added the guard, `scripts/check_env_local.sh`, which checks the file before make includes it.
+- #28 added the guard, `scripts/env_local.sh`, which checks the file before make includes it.
 - #33 and #36 added the filtered copy for names that `.env.local.example` does not list, and the checks on the copy's path before make includes and deletes it.
 - #32 and #37 added the `selftest=` role markers.
 - #42: make keeps the blanks before an inline `#` comment, and at the end of a line, as part of a value. #44 refuses such path values, which catches the mistake without removing its cause. Plain values still keep the blanks, so `PYTEST_WORKERS=4   # c` gives make `4` followed by three spaces.
@@ -22,7 +22,7 @@ The comments on #43 add two more problems:
 
 The check script gains a loader mode. It reads `.env.local` once, keeps the names `.env.local.example` lists, and prints their values in an encoded form. `Makefile` reads that output with one `$(shell ...)` call, decodes it with make functions, assigns each value to its name, and exports exactly those names to recipes. No text from `.env.local` is ever parsed as make code. The values arrive in make as function results, and make uses a function result as text without expanding it again.
 
-**Loader output.** `scripts/check_env_local.sh --make <file> <example>` prints to stdout either `OK` followed by one `NAME=value` word per setting, or the refusal line the check prints today, such as `line 3 (reason); line 7 (reason)`. In each value, `%` is written `%25` and a space `%20`, so each setting is one word. The loader reports unlisted names on stderr, by line and name, and leaves them out. Values never hold a tab, a newline or another control character, because the check refuses them, so no other character needs encoding.
+**Loader output.** `scripts/env_local.sh --make <file> <example>` prints to stdout either `OK` followed by one `NAME=value` word per setting, or the refusal line the check prints today, such as `line 3 (reason); line 7 (reason)`. In each value, `%` is written `%25` and a space `%20`, so each setting is one word. The loader reports unlisted names on stderr, by line and name, and leaves them out. Values never hold a tab, a newline or another control character, because the check refuses them, so no other character needs encoding.
 
 **Values.** The loader accepts the lines the check accepts today, and also the path values ending in blanks that #44 refuses. It gives each setting the value make gives it today, with one change: blanks at the end of a value are removed, before an inline comment or at the end of the line. That is the fix for #42. A value starts after the `=` and its leading blanks. Backslashes follow make's rule for a run of backslashes directly before a `#`: the run is halved (rounded down), and the `#` is a literal character when the run is odd and starts a comment when it is even. Backslashes anywhere else stay as written. So `a\#b` gives `a#b`, `a\\#b` gives `a\`, `a\\\#b` gives `a\#b`, and `a\\b` gives `a\\b` (checked on 3.81). Quotes stay part of the value, as today. When a name appears twice, the last line wins, as with make.
 
@@ -47,7 +47,7 @@ endif
 env_local.dir0 := $(dir $(lastword $(MAKEFILE_LIST)))
 env_local.find = f=$(call env_local.q,$(MAKEFILE_LIST)); while [ ! -f "$$f" ]; do case $$f in *" "*) f="$${f$(env_local.hash)* }" ;; *) break ;; esac; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"
 env_local.dir = $(if $(filter 1,$(words $(MAKEFILE_LIST))),$(env_local.dir0),$(or $(shell $(env_local.find)),$(env_local.dir0)))
-env_local.cmd = env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call env_local.q,$(env_local.d)scripts/check_env_local.sh) --make .env.local $(call env_local.q,$(env_local.d).env.local.example)
+env_local.cmd = env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call env_local.q,$(env_local.d)scripts/env_local.sh) --make .env.local $(call env_local.q,$(env_local.d).env.local.example)
 # Run both $(shell ...) calls under /bin/sh, which reads no BASH_ENV, then restore SHELL
 # and .SHELLFLAGS. override when either came from the command line or an override
 # directive, where a plain assignment is ignored.
@@ -166,17 +166,17 @@ Alternative considered: **the environment wins over `.env.local`**, as most dote
 
 **Recommendation: the pull request that switches `Makefile` adds a subsection under "Catching Up With Upstream" in `docs/template-adoption.md`, with one path for projects that adopted the guard and one for projects that never did.** The note is written when the change takes effect, so it describes the real code. It covers:
 
-- **Both paths.** Copy `scripts/check_env_local.sh` and the `Makefile` loader block in the same change, because the output format ties them together. Make-level uses, `make NAME=value` overrides and the order in question 3 keep working unchanged. Remove the bare `export` (or `.EXPORT_ALL_VARIABLES`), then look for recipes and scripts that read from the environment a name that `.env.local.example` does not list, such as a derived `PYTHON`, and add `export NAME` for each. `unexport` lines that only kept names out of the bare `export` can go.
+- **Both paths.** Copy `scripts/env_local.sh` and the `Makefile` loader block in the same change, because the output format ties them together. Make-level uses, `make NAME=value` overrides and the order in question 3 keep working unchanged. Remove the bare `export` (or `.EXPORT_ALL_VARIABLES`), then look for recipes and scripts that read from the environment a name that `.env.local.example` does not list, such as a derived `PYTHON`, and add `export NAME` for each. `unexport` lines that only kept names out of the bare `export` can go.
 - **From the guard.** Replace the guard block with the loader block. `.env.local` and `.env.local.example` need no change, and the `# path` and `selftest=` markers stay. A path line the guard refused for blanks before a comment now loads with the blanks removed.
-- **Without the guard.** Replace `include .env.local` or `-include .env.local` with the loader block directly; there is no need to adopt the guard first. Before switching, run `bash scripts/check_env_local.sh .env.local .env.local.example`, which prints the lines the loader would refuse and the names it would leave out. List every name in `.env.local.example`, mark each path variable `# path`, and move any make syntax in `.env.local`, such as `:=` or `$(...)`, into `Makefile` as a derived name. A file that already holds only plain `NAME=value` lines with listed names, as in the project described on #43, needs no change.
+- **Without the guard.** Replace `include .env.local` or `-include .env.local` with the loader block directly; there is no need to adopt the guard first. Before switching, run `bash scripts/env_local.sh .env.local .env.local.example`, which prints the lines the loader would refuse and the names it would leave out. List every name in `.env.local.example`, mark each path variable `# path`, and move any make syntax in `.env.local`, such as `:=` or `$(...)`, into `Makefile` as a derived name. A file that already holds only plain `NAME=value` lines with listed names, as in the project described on #43, needs no change.
 
-No file is renamed or removed, so "Renamed and Removed Files" gets no entry.
+The script was renamed to `scripts/env_local.sh` (decision on #43, 2027-01-01), so "Renamed and Removed Files" in `docs/template-adoption.md` has an entry, and a project that copied the guard renames its copy.
 
 ### 5. The Guard During the Migration
 
 **Recommendation: the template drops the include in the same change that adds the loader, with no fallback to it, and keeps the script's `--copy` mode for one transition period.** The guard's rules do not go away: they become the loader's rules, in the same script, with the same self-test cases. A fallback that includes `.env.local` when the loader fails would bring back every problem above, and running both paths would double the make checks. A project that never adopted the guard skips it and moves straight to the loader (question 4).
 
-`scripts/check_env_local.sh` is copied byte for byte into adopting projects ("Shared Scripts and Local Configuration" in `docs/template-adoption.md`). A project that copies the new script before it changes its `Makefile` still calls `--copy`, so the switch keeps `--copy` working as it does today, and a later pull request removes it and its checks. Removing it at once would make the guard stop every target in such a project, which is loud but avoidable.
+`scripts/env_local.sh` is copied byte for byte into adopting projects ("Shared Scripts and Local Configuration" in `docs/template-adoption.md`). A project that copies the new script before it changes its `Makefile` still calls `--copy`, so the switch keeps `--copy` working as it does today, and a later pull request removes it and its checks. Removing it at once would make the guard stop every target in such a project, which is loud but avoidable.
 
 ## What It Fixes and What It Costs
 
@@ -218,7 +218,7 @@ Each point was checked in the GNU make manual or by a small experiment with GNU 
 
 Each step is one pull request. Tests come first and fail before the change, following `docs/testing-guide.md`. Run `make check-env-local` on 3.81 and on a 4.x make, and `make test SSOT_MEMORY_DIR=`.
 
-1. **Loader mode in the script.** Add `--make` to `scripts/check_env_local.sh`. `Makefile` does not change.
+1. **Loader mode in the script.** Add `--make` to `scripts/env_local.sh`. `Makefile` does not change.
    - Positive controls: plain values; path values with spaces, quotes, parentheses, `&`, `;` and non-ASCII characters; `%`, a literal `%20` and `%25`; an empty value; a value holding `=`; blanks after `=`; blanks before an inline comment and at the end of a line removed, for path and plain values (the #42 lines `PYTEST_WORKERS=4   # c` and `GIT_CLEANUP_BASE=upstream/trunk   # c`); backslash runs before `#` and elsewhere, each compared with what make's `include` gives on the same line (`a\#b`, `a\\#b`, `a\\\#b`, `a\\\\#b`, `a\\b`, and a backslash inside a path); a name set twice, where the last wins and one word is printed; a listed name that `.env.local` does not set, which prints no word.
    - Negative controls: `GPATH` joins the script's reserved names and is refused even when listed; every form the check refuses today gives the same refusal line, no `OK` and no values, with exit status 1; an unlisted name is left out of stdout and named with its line on stderr, without its value.
    - Round trip: for each positive case, a throwaway makefile with the decoding lines prints `$(NAME)` and `$$NAME`, and both match the expected bytes.
@@ -239,5 +239,5 @@ An optional step 0 could run the current guard's `$(shell ...)` under `/bin/sh` 
 1. **Question 2 departs from the proposal in #43**, which had the loader pass values to each recipe. This design has make export them instead, because make must hold them anyway for question 1. Is that acceptable?
 2. **How long does `--copy` stay** after step 2: a fixed period, or until the maintainer decides? Or should step 2 remove it at once?
 3. **Step 0:** is the interim `BASH_ENV` fix to the current guard worth a pull request?
-4. **The script's name.** The recommendation keeps `scripts/check_env_local.sh`, which avoids a rename entry and a change in every adopting project, although the script now also loads. Is a rename wanted?
+4. **The script's name.** Settled: the script was renamed to `scripts/env_local.sh` (decision on #43, 2027-01-01), because it now loads `.env.local` as well as checking it.
 5. **Quotes.** The loader keeps quotes as part of a value, as make does today. Many dotenv loaders strip one pair of surrounding quotes. Keeping them avoids changing the meaning of existing files; should the loader strip them instead?
