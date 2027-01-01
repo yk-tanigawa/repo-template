@@ -78,7 +78,7 @@
 # Any other entry, or a failed or short hash-object, cat-file or rev-list run,
 # keeps the directory. The in-use checks above apply, with "changed
 # recently" meaning any file in it. --execute checks registration and content
-# again right before it deletes each leftover. When `git worktree remove` fails after
+# again right before it deletes each leftover, reading the refs again for each. When `git worktree remove` fails after
 # git has unregistered the worktree, the same check runs on what is left and,
 # if it passes, rm -rf finishes the job; if not, what is left and the
 # worktree's branch are kept.
@@ -743,10 +743,11 @@ leftover_check() {
 # as the leftover checks run before the branches are deleted. Indexes, older
 # stashes and other reflog entries do not count, as they are short-lived.
 #
-# held_read reads the refs and the worktree list once per phase: at the
-# first check of the listing, again at the first check after --execute
-# starts, and again after each worktree --execute removes (snap_ok=0 marks
-# them to be read again). Listing the objects walks the history, so the
+# held_read reads the refs and the worktree list once for all the checks of
+# the listing, and --execute reads them again right before each of its
+# checks (snap_ok=0 marks them to be read again), so another process that
+# deletes a ref between two leftovers cannot leave the second one checked
+# against that ref. Listing the objects walks the history, so the
 # lists are kept for the run in the job cache: held.tips, the trees and
 # blobs in the trees at the tips (--no-walk), and held.all, those of the
 # whole history, made only when a blob is not in held.tips. Both are made
@@ -788,8 +789,8 @@ skip_filter() {
 }
 
 # Read the refs and the worktree list into snap_refs and snap_wts, unless
-# this phase has read them already, with git's errors in file $1. Outside a
-# run, read them every time.
+# they were read since snap_ok was last set to 0, with git's errors in file
+# $1. Outside a run, read them every time.
 held_read() {
     if [ "$snap_ok" = 1 ] && [ -n "${job_cache:-}" ]; then return 0; fi
     snap_ok=0
@@ -1293,8 +1294,6 @@ cleanup() {
     echo "Branch tips saved to $backup"
 
     local p failed=0 removed
-    # A new phase: the leftover checks read the refs and worktrees again.
-    snap_ok=0
     if [ "${#wt_delete[@]}" -gt 0 ]; then
         for i in "${!wt_delete[@]}"; do
             p="${wt_delete[$i]}"
@@ -1323,8 +1322,7 @@ cleanup() {
             fi
             removed=0
             if git worktree remove "$p"; then removed=1; fi
-            # The worktree list has changed, and refs may have too: the next
-            # leftover check reads them again.
+            # Each check --execute makes reads the refs and worktrees again.
             snap_ok=0
             if [ "$removed" = 1 ]; then
                 echo "removed worktree $p"
@@ -1374,6 +1372,9 @@ cleanup() {
                 echo "kept leftover $p: it is now a registered worktree (checked again before deleting)"
                 continue
             fi
+            # Read the refs and worktrees again: another process may have
+            # moved or deleted one since the previous check.
+            snap_ok=0
             if ! leftover_check "$p"; then
                 echo "kept leftover $p: $lo_reason (checked again before deleting)"
                 print_lo_examples
@@ -2392,6 +2393,42 @@ EOF
     expect "the leftover is kept" 'KEEP    .*/\.claude/worktrees/lo-race  not a registered worktree; 1 file\(s\) git does not hold'
     expect "the leftover held by main is removed" '^removed leftover .*/\.claude/worktrees/lo-ok \(all content in git\)$'
     if [ -f "$tmp/cp-work/.claude/worktrees/lo-race/r.txt" ]; then echo "  ok    lo-race kept"; else echo "  FAIL  lo-race should be kept"; fails=$((fails + 1)); fi
+
+    # --execute reads the refs again right before each leftover's check.
+    # In td-work, tag t is the only ref that holds t.txt, which b-lo holds;
+    # a-lo holds a.txt as on main. A stub squeue, which --execute runs right
+    # before it checks each leftover again, deletes tag t once a-lo is gone,
+    # so b-lo's check must see that t no longer holds t.txt.
+    (
+        set -e
+        cd "$tmp"
+        git init -q --bare td-origin.git
+        git init -q td-work && cd td-work
+        git checkout -q -b main
+        echo a > a.txt && git add a.txt && git commit -qm A
+        git remote add origin ../td-origin.git && git push -q origin main
+        t="$(echo 'only in tag t' | git hash-object -w --stdin)"
+        git tag t "$(git commit-tree -p main -m t "$(printf '100644 blob %s\tt.txt\n' "$t" | git mktree)")"
+        printf '.claude/\n' >> .git/info/exclude
+        mkdir -p .claude/worktrees/a-lo .claude/worktrees/b-lo
+        cp a.txt .claude/worktrees/a-lo/ && echo 'only in tag t' > .claude/worktrees/b-lo/t.txt
+        mkdir -p "$tmp/bin-tagdel"
+        printf '#!/bin/sh\nif [ ! -d "%s" ]; then git -C "%s" tag -d t >/dev/null 2>&1; fi\nexit 0\n' \
+            "$tmp/td-work/.claude/worktrees/a-lo" "$tmp/td-work" > "$tmp/bin-tagdel/squeue"
+        chmod +x "$tmp/bin-tagdel/squeue"
+    ) || { echo "FAIL: could not build the tag-deleted fixture"; return 1; }
+
+    echo "a ref deleted between two leftovers' checks again before deleting (stub squeue, --execute):"
+    out="$(PATH="$tmp/bin-tagdel:$PATH" GIT_CLEANUP_SCHEDULER=slurm bash "$script" --no-gh --recent-minutes 0 "$tmp/td-work" --execute 2>&1)" || true
+    expect "the leftover held by tag t is listed for deletion" 'DELETE  .*/\.claude/worktrees/b-lo  not a registered worktree; nothing would be lost'
+    expect "the first leftover is removed" '^removed leftover .*/\.claude/worktrees/a-lo \(all content in git\)$'
+    if git -C "$tmp/td-work" rev-parse -q --verify refs/tags/t >/dev/null; then
+        echo "  FAIL  the stub did not delete tag t"; fails=$((fails + 1))
+    else
+        echo "  ok    the stub deleted tag t"
+    fi
+    expect "the leftover is kept once tag t is gone" "kept leftover .*/b-lo: 1 file\\(s\\) git does not hold, for example: \\(checked again before deleting\\)"
+    if [ -f "$tmp/td-work/.claude/worktrees/b-lo/t.txt" ]; then echo "  ok    b-lo kept"; else echo "  FAIL  b-lo should be kept"; fails=$((fails + 1)); fi
 
     # A branch with far more unmerged commits than two pipe buffers (64 KiB
     # each) hold in `git cherry` output, built with git fast-import. A
