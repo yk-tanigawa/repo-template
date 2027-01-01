@@ -288,6 +288,8 @@ selftest_marker_problems() {
 
 self_test() {
     local script root tmp out rc fails=0 hostile i warn n
+    # The make the make checks run: ENV_LOCAL_MAKE, or make.
+    local mkcmd="${ENV_LOCAL_MAKE:-make}"
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
@@ -300,7 +302,9 @@ self_test() {
     fail() { echo "  FAIL  $1"; fails=$((fails + 1)); }
     # run <env-file> [example]: check a file; sets out and rc.
     # Warnings go to stderr, so out holds only the verdict; warn holds stderr.
-    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>"$tmp/err")"; rc=$?; warn="$(cat "$tmp/err")"; }
+    # ENV_LOCAL_QUIET is cleared, so a value exported in the caller's shell
+    # does not hide the warnings the checks look for.
+    run() { out="$(env -u ENV_LOCAL_QUIET bash "$script" "$1" "${2:-$tmp/example}" 2>"$tmp/err")"; rc=$?; warn="$(cat "$tmp/err")"; }
     # expect_warning <description> <exact warning, or "" for none>
     expect_warning() {
         if [ "$warn" = "$2" ]; then ok "$1"
@@ -358,7 +362,7 @@ EOF
     run "$tmp/no-such-file"; expect "a missing file" "cannot read the settings file $tmp/no-such-file"
     : > "$tmp/env"; run "$tmp/env" "$tmp/no-such-example"
     expect "a missing example" "cannot read the example file $tmp/no-such-example"
-    out="$(bash "$script" "$tmp/env" 2>&1)"; rc=$?
+    out="$(env -u ENV_LOCAL_QUIET bash "$script" "$tmp/env" 2>&1)"; rc=$?
     if [ "$rc" = 2 ]; then ok "one argument is a usage error"; else fail "one argument is a usage error"; fi
 
     echo "names:"
@@ -518,7 +522,7 @@ copy_tests() {
     mkdir -p "$tmp/td" "$tmp/t d"
     # copy_run <TMPDIR>: check $tmp/env with --copy; sets out, rc and copy.
     copy_run() {
-        out="$(TMPDIR="$1" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
+        out="$(env -u ENV_LOCAL_QUIET TMPDIR="$1" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
         [[ $out =~ $re ]] && copy="${BASH_REMATCH[1]}"
     }
     printf 'PLAIN=a\nNEW_ROOT=/SECRET y\n# c\nNEW_FLAG=SECRET\nROOT=/b' > "$tmp/env"
@@ -551,7 +555,7 @@ exec '$(command -v mktemp)' "\$@"
 EOF
     chmod +x "$tmp/stub/mktemp"
     printf 'PLAIN=a\nNEW_ROOT=/SECRET y\n# c\nNEW_FLAG=SECRET\nROOT=/b\n' > "$tmp/env"
-    out="$(PATH="$tmp/stub:$PATH" TMPDIR="$tmp/td" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
+    out="$(env -u ENV_LOCAL_QUIET PATH="$tmp/stub:$PATH" TMPDIR="$tmp/td" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
     [[ $out =~ $re ]] && copy="${BASH_REMATCH[1]}"
     if [ "$rc" = 0 ] && [ -n "$copy" ] && [ "$(cat "$copy")" = "$(printf 'PLAIN=a\n\n# c\n\nROOT=/b')" ]; then ok "a line added to the file after the check does not reach the copy"
     else fail "a line added to the file after the check does not reach the copy"; echo "        got (exit $rc): $out"; fi
@@ -611,7 +615,7 @@ renamed_copy() {
 # that use the role variables run on the renamed copies.
 renamed_tests() {
     local root="$1" tmp="$2" n log want
-    if ! command -v make >/dev/null 2>&1; then return 0; fi
+    if ! command -v "$mkcmd" >/dev/null 2>&1; then return 0; fi
     echo "make, variables renamed in a copy of Makefile and .env.local.example:"
     # renamed_fails <case> <declare> <names...>: run the role checks on a
     # renamed copy in a subshell, and print how many failed.
@@ -699,23 +703,23 @@ guard_make_tests() {
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/m k/"
     cp "$mk/scripts/env_local.sh" "$tmp/m k/scripts/"
     printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory checks the current directory's .env.local" "$out" "$rc"
     # Two spaces in a row, a makefile read first from MAKEFILES, and a wrapper
     # makefile that includes this one.
     mkdir -p "$tmp/s  p/scripts"
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/s  p/"
     cp "$mk/scripts/env_local.sh" "$tmp/s  p/scripts/"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with two spaces in a row in the Makefile's directory" "$out" "$rc"
     : > "$tmp/elsewhere/first.mk"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" MAKEFILES=first.mk make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" MAKEFILES=first.mk "$mkcmd" -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory and a makefile in MAKEFILES" "$out" "$rc"
     printf 'include %s/m\\ k/Makefile\n' "$tmp" > "$tmp/elsewhere/wrap.mk"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f wrap.mk env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f wrap.mk env-probe 2>&1)"; rc=$?
     unlisted "a wrapper makefile that includes a Makefile whose directory has a space" "$out" "$rc"
     printf 'X := $(shell touch marker)\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out" && [ ! -e "$tmp/elsewhere/marker" ]; then ok "make -f with a space in the Makefile's directory stops on a refused line"
     else fail "make -f with a space in the Makefile's directory stops on a refused line"; echo "        got (exit $rc): $out"; fi
 }
@@ -724,8 +728,8 @@ guard_make_tests() {
 # three role variables, as for the renamed copies.
 make_tests() {
     local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo name lint=ruff
-    if ! command -v make >/dev/null 2>&1; then
-        echo "make: SKIP - make is not on PATH"
+    if ! command -v "$mkcmd" >/dev/null 2>&1; then
+        echo "make: SKIP - $mkcmd is not on PATH"
         return 0
     fi
     # The project's names for the external data root, the related-repository
@@ -756,7 +760,7 @@ make_tests() {
     fi
 
     # A clean environment, so the outer make's variables do not leak in.
-    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
+    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 "$mkcmd" "$@" 2>&1); }
     # unlisted <description> <output> <rc>: make warned about line 2 and went on.
     unlisted() {
         if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
@@ -779,7 +783,7 @@ make_tests() {
         no_marker "$desc"
     }
 
-    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
+    echo "make, version $("$mkcmd" --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
     if [ "$only" != roles ]; then guard_make_tests; fi
 
     printf '%s=$(shell touch marker)\n' "$data" > "$mk/.env.local"
@@ -841,7 +845,7 @@ make_tests() {
     # count as the verdict.
     printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
     printf 'echo warning >&2\n' > "$tmp/bash_env"
-    out="$(cd "$mk" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 make help 2>&1)"; rc=$?
+    out="$(cd "$mk" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 "$mkcmd" help 2>&1)"; rc=$?
     if [ "$rc" = 0 ]; then ok "a warning on stderr does not stop make help"
     else fail "a warning on stderr does not stop make help"; echo "        got (exit $rc): $out"; fi
 
