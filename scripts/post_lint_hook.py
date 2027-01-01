@@ -27,22 +27,35 @@ CLOSES=1 is added to a post that closes an issue: a gh api edit that sets
 state=closed, or a comment on, or edit of, an issue that the same command
 closes with gh issue close or a gh api state=closed edit.
 
-Commands chained with &&, ||, ;, | or newlines, subshells, $(...) and backtick
-substitutions, bash -c scripts and eval are each checked, with the files that
-earlier parts of the outer command write. Heredoc bodies and quoted text are
-not commands, except a heredoc or here-string that a shell runs as its script
-(no -c and no script argument, or -s; directly or through a pipe, as in
-bash <<'EOF' or cat <<'EOF' | bash): such a call is blocked when that text
-holds a gh post. A body the hook cannot check is blocked: a body file that does
-not exist yet or that an earlier part of the same command writes (the hook runs
-before the command), a body read from stdin or named through a variable, a
-title named through a variable, gh run through xargs, find -exec or parallel,
-and a command it cannot parse that has gh issue, gh pr or gh api in command
-position. As a last check, the hook fails closed: when the command, outside
-heredoc bodies and with backslash line continuations joined, has gh followed by a posting subcommand and a body, comment or
-title flag more often than the parser found such gh commands, as with gh behind
-a wrapper it does not know or inside quoted text, the call is blocked. When the
-hook itself fails, it blocks a command that may post and lets any other through.
+Commands chained with &&, ||, ;, | or newlines, subshells, $(...), backtick,
+<(...) and >(...) substitutions, bash -c scripts and eval are each checked, with
+the files that earlier parts of the outer command write. Heredoc bodies and
+quoted text are not commands, except text that a shell runs as code:
+
+- a heredoc or here-string on the standard input of a shell that reads its
+  script from there (no -c and no script argument once options are skipped,
+  where -o, +o, -O and +O take a value; or -s; or a script argument of - or
+  /dev/stdin), or of source or . /dev/stdin, given directly or written by an
+  earlier command of the same pipeline, as in bash -o pipefail <<'EOF' or
+  cat <<'EOF' | tee log | bash, where a subshell, { ...; } group, if, loop or
+  case counts as one command of the pipeline;
+- a substitution whose output a shell runs: in the script of bash -c, the words
+  of eval, the script argument of a shell, source or ., a < redirect into a
+  shell reading its standard input, or an earlier command of a pipeline into
+  such a shell, as in eval "$(cat <<'EOF' ... EOF)" or source <(cat <<'EOF').
+
+Such a call is blocked when that text holds a gh post. A body the hook cannot
+check is blocked: a body file that does not exist yet or that an earlier part of
+the same command writes (the hook runs before the command), a body read from
+stdin or named through a variable, a title named through a variable, gh run
+through xargs, find -exec or parallel, and a command it cannot parse that has gh
+issue, gh pr or gh api in command position. As a last check, the hook fails
+closed: when the command, with the heredoc bodies that the parser skips removed
+and then backslash line continuations joined, has gh followed by a posting
+subcommand and a body, comment or title flag more often than the parser found
+such gh commands, as with gh behind a wrapper it does not know or inside quoted
+text, the call is blocked. When the hook itself fails, it blocks a command that
+may post and lets any other through.
 
 Usage (as Claude Code runs it):
     python3 scripts/post_lint_hook.py < hook-input.json
@@ -84,7 +97,6 @@ RAW_POST_RE = re.compile(
     r"\s(?:-[fF]|--field|--raw-field)[\s=]+['\"]?"
     r"(?:body|title)=)"
 )
-HEREDOC_LINE_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)\\?([A-Za-z_][\w.-]*)\2")
 
 
 def _join(text: str) -> str:
@@ -109,12 +121,15 @@ WRITE_REDIRECTS = {">", ">>", "&>", ">|"}
 HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;&|<>()'\"]+))")
 
 
-def _skip_heredocs(src: str, j: int, pending: List[Tuple], bodies: Optional[Dict[int, str]] = None) -> int:
+def _skip_heredocs(src: str, j: int, pending: List[Tuple], bodies: Optional[Dict[int, str]] = None,
+                   spans: Optional[List[Tuple[int, int]]] = None) -> int:
     """Index after the heredoc bodies that start at src[j], just after a newline.
 
     ``pending`` holds (delimiter, strip tabs) or (delimiter, strip tabs, token index); with
-    ``bodies``, each body is stored under its delimiter's token index.
+    ``bodies``, each body is stored under its delimiter's token index. With ``spans``, the
+    (start, end) range of the bodies and their delimiter lines in ``src`` is added to it.
     """
+    start = j
     for entry in pending:
         delim, strip_tabs = entry[0], entry[1]
         lines: List[str] = []
@@ -127,6 +142,8 @@ def _skip_heredocs(src: str, j: int, pending: List[Tuple], bodies: Optional[Dict
         if bodies is not None and len(entry) > 2:
             bodies[entry[2]] = "\n".join(lines)
     pending.clear()
+    if spans is not None:
+        spans.append((start, j))
     return j
 
 
@@ -137,7 +154,7 @@ def _close(src: str, j: int, ch: str) -> int:
     return e
 
 
-def _skip_dquote(src: str, j: int) -> int:
+def _skip_dquote(src: str, j: int, spans: Optional[List[Tuple[int, int]]] = None) -> int:
     """Index after the double-quoted string that opens at src[j]."""
     j += 1
     while j < len(src):
@@ -147,7 +164,7 @@ def _skip_dquote(src: str, j: int) -> int:
         elif c == '"':
             return j + 1
         elif src.startswith("$(", j):
-            j = _match_paren(src, j + 1) + 1
+            j = _match_paren(src, j + 1, spans) + 1
         elif c == "`":
             j = _close(src, j, "`") + 1
         else:
@@ -155,7 +172,7 @@ def _skip_dquote(src: str, j: int) -> int:
     raise ParseError('an unbalanced "')
 
 
-def _match_paren(src: str, k: int) -> int:
+def _match_paren(src: str, k: int, spans: Optional[List[Tuple[int, int]]] = None) -> int:
     """Index of the ')' that closes the '(' at src[k], skipping quotes, comments and heredoc bodies."""
     arithmetic = src.startswith("((", k)
     depth, j = 0, k
@@ -169,7 +186,7 @@ def _match_paren(src: str, k: int) -> int:
             j = _close(src, j, "'") + 1
             continue
         if c == '"':
-            j = _skip_dquote(src, j)
+            j = _skip_dquote(src, j, spans)
             continue
         if c == "`":
             j = _close(src, j, "`") + 1
@@ -185,7 +202,7 @@ def _match_paren(src: str, k: int) -> int:
                 j = m.end()
                 continue
         if c == "\n" and pending:
-            j = _skip_heredocs(src, j + 1, pending)
+            j = _skip_heredocs(src, j + 1, pending, spans=spans)
             continue
         if c == "(":
             depth += 1
@@ -197,13 +214,16 @@ def _match_paren(src: str, k: int) -> int:
     raise ParseError("an unclosed $(...)")
 
 
-def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, str]] = None) -> List[Tuple[str, str]]:
+def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, str]] = None,
+             spans: Optional[List[Tuple[int, int]]] = None) -> List[Tuple[str, str]]:
     """Split a command into ("word", text) and ("op", operator) tokens.
 
-    Quotes are removed from words, comments dropped and heredoc bodies skipped.
-    The text of each $(...) or backtick substitution is added to ``subs``, with
-    the index of the token it is part of, so the caller checks it as a command too.
-    With ``bodies``, each heredoc body is stored under the token index of its delimiter.
+    Quotes are removed from words, comments dropped and heredoc bodies skipped,
+    also inside $(...). The text of each $(...), backtick, <(...) or >(...)
+    substitution is added to ``subs``, with the index of the token it is part of,
+    so the caller checks it as a command too. With ``bodies``, each heredoc body
+    is stored under the token index of its delimiter; with ``spans``, the range
+    of each skipped heredoc body in ``src`` is added to it.
     """
     toks: List[Tuple[str, str]] = []
     word: List[str] = []
@@ -222,8 +242,8 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
         word, in_word = [], False
 
     def substitution(i: int) -> int:
-        if src.startswith("$(", i):
-            e = _match_paren(src, i + 1)
+        if src[i] in "$<>":
+            e = _match_paren(src, i + 1, spans)
             if not src.startswith("$((", i):
                 subs.append((src[i + 2:e], len(toks)))
         else:
@@ -264,7 +284,7 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
                 else:
                     word.append(d)
                     i += 1
-        elif src.startswith("$(", i) or c == "`":
+        elif src.startswith("$(", i) or c == "`" or (src.startswith(("<(", ">("), i) and not in_word):
             i = substitution(i)
             in_word = True
         elif src.startswith("${", i):
@@ -293,7 +313,7 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
             if op in ("<<", "<<-"):
                 want_delim.append(op == "<<-")
             elif op == "\n" and heredocs:
-                i = _skip_heredocs(src, i, heredocs, bodies)
+                i = _skip_heredocs(src, i, heredocs, bodies, spans)
     end_word()
     return toks
 
@@ -301,30 +321,45 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
 class Segment:
     """One simple command: its words, the files it writes by redirect, its directory when known,
     the range of token indexes it spans, the heredoc and here-string texts on its standard input,
-    and whether a pipe feeds it the previous segment's output."""
+    and whether a pipe feeds it the previous segment's output.
+
+    ``idx`` holds the token index of each word, ``stdin_at`` the token indexes of its ``<``
+    redirect targets, and ``pipe_start`` the index of the first segment of its pipeline, where a
+    subshell or { ...; } group, if, loop or case counts as one element of the pipeline."""
 
     def __init__(self, words: List[str], writes: List[str], cwd: Optional[str], first: int, last: int,
-                 stdin: Optional[List[str]] = None, piped: bool = False) -> None:
+                 stdin: Optional[List[str]] = None, piped: bool = False, idx: Optional[List[int]] = None,
+                 stdin_at: Optional[List[int]] = None, pipe_start: int = 0) -> None:
         self.words, self.writes, self.cwd, self.first, self.last = words, writes, cwd, first, last
         self.stdin, self.piped = stdin or [], piped
+        self.idx, self.stdin_at, self.pipe_start = idx or [], stdin_at or [], pipe_start
+
+
+# Words that open and close a compound command when they start a command.
+GROUP_OPEN = {"{", "if", "while", "until", "for", "select", "case"}
+GROUP_CLOSE = {"}", "fi", "done", "esac"}
 
 
 def segments(toks: List[Tuple[str, str]], cwd: Optional[str], bodies: Optional[Dict[int, str]] = None) -> List[Segment]:
     out: List[Segment] = []
     stack: List[Optional[str]] = []
+    groups: List[Tuple[int, str]] = []  # each open group: the pipeline start outside it, and its opener
     words: List[str] = []
+    idx: List[int] = []
     writes: List[str] = []
     stdin: List[str] = []
+    stdin_at: List[int] = []
     first = 0
     piped = False
+    pipe_start = 0
     i = 0
 
     def flush(last: int) -> None:
-        nonlocal words, writes, stdin, cwd
-        if words or writes or stdin:
-            out.append(Segment(words, writes, cwd, first, last, stdin, piped))
+        nonlocal words, idx, writes, stdin, stdin_at, cwd
+        if words or writes or stdin or stdin_at:
+            out.append(Segment(words, writes, cwd, first, last, stdin, piped, idx, stdin_at, pipe_start))
             cwd = _after_cd(words, cwd)
-        words, writes, stdin = [], [], []
+        words, idx, writes, stdin, stdin_at = [], [], [], [], []
 
     while i < len(toks):
         kind, value = toks[i]
@@ -334,8 +369,14 @@ def segments(toks: List[Tuple[str, str]], cwd: Optional[str], bodies: Optional[D
             piped = value == "|"
             if value == "(":
                 stack.append(cwd)
-            elif value == ")" and stack:
-                cwd = stack.pop()
+                groups.append((pipe_start, "("))
+                pipe_start = len(out)
+            elif value == ")":
+                if groups and groups[-1][1] == "(":  # otherwise the end of a case pattern
+                    cwd = stack.pop() if stack else cwd
+                    pipe_start = groups.pop()[0]
+            elif value != "|":
+                pipe_start = len(out)
         elif kind == "op":  # a redirect and its target
             target = toks[i + 1][1] if i + 1 < len(toks) and toks[i + 1][0] == "word" else ""
             if value in WRITE_REDIRECTS and target:
@@ -344,9 +385,18 @@ def segments(toks: List[Tuple[str, str]], cwd: Optional[str], bodies: Optional[D
                 stdin.append(target)
             elif value in ("<<", "<<-") and target:
                 stdin.append((bodies or {}).get(i + 1, ""))
+            elif value == "<" and target:
+                stdin_at.append(i + 1)
             i += 1 if target else 0
         else:
+            if all(w in PREFIX_WORDS or w in GROUP_OPEN for w in words):
+                if value in GROUP_OPEN:
+                    groups.append((pipe_start, value))
+                    pipe_start = len(out)
+                elif value in GROUP_CLOSE and groups:
+                    pipe_start = groups.pop()[0]
             words.append(value)
+            idx.append(i)
         i += 1
     flush(len(toks) - 1)
     return out
@@ -374,18 +424,26 @@ def _resolve(path: str, cwd: Optional[str]) -> Optional[str]:
 
 
 def strip_heredoc_bodies(src: str) -> str:
-    """The command without its heredoc bodies, for the fail-closed count."""
+    """The command without its heredoc bodies, for the fail-closed count.
+
+    The bodies are the ones the tokenizer skips, also inside $(...), so the count and the parser
+    agree on where each body ends. Line continuations are joined only afterwards: a body line
+    that ends in a backslash does not continue into the delimiter line. When the command cannot
+    be parsed, nothing is removed.
+    """
+    spans: List[Tuple[int, int]] = []
+    try:
+        tokenize(src, [], None, spans)
+    except ParseError:
+        return src
     out: List[str] = []
-    pending: List[Tuple[str, bool]] = []
-    for line in src.split("\n"):
-        if pending:
-            delim, strip_tabs = pending[0]
-            if (line.lstrip("\t") if strip_tabs else line) == delim:
-                pending.pop(0)
-            continue
-        out.append(line)
-        pending = [(m.group(3), m.group(1) == "-") for m in HEREDOC_LINE_RE.finditer(line)]
-    return "\n".join(out)
+    j = 0
+    for start, end in sorted(spans):
+        if start >= j:
+            out.append(src[j:start])
+            j = end
+    out.append(src[j:])
+    return "".join(out)
 
 
 # ---------------------------------------------------------------- gh commands
@@ -653,11 +711,49 @@ def _gh_group(words: List[str]) -> Tuple[Optional[str], Optional[str], List[str]
     return (names[0] if names else None, names[1] if len(names) > 1 else None, words[i:])
 
 
+STDIN_PATHS = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
+# Shell options that take a value, as in bash -o pipefail or bash -O extglob.
+SHELL_VALUE_LONG = {"--rcfile", "--init-file", "--init-command"}
+
+
+def _shell_script(words: List[str]) -> Tuple[bool, Optional[int]]:
+    """For a shell call without -c: whether it reads its script from standard input, and the index
+    of its script argument, or None. Options are skipped; -o, +o, -O and +O take a value."""
+    i, stdin_flag = 1, False
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            i += 1
+            break
+        if w.startswith("--"):
+            i += 2 if w in SHELL_VALUE_LONG else 1
+        elif len(w) > 1 and w[0] in "-+":
+            stdin_flag = stdin_flag or (w[0] == "-" and "s" in w[1:])
+            i += 1 + sum(w[1:].count(ch) for ch in "oO")
+        else:
+            break
+    if stdin_flag or i >= len(words):
+        return True, None
+    return words[i] in STDIN_PATHS, i
+
+
 def _holds_post(text: str, cwd: Optional[str], depth: int, earlier: List[Segment]) -> bool:
     """Whether a script a shell reads from its standard input holds a gh post."""
     inner = Result()
     analyze(text, cwd, inner, depth + 1, earlier)
     return bool(inner.found or inner.jobs or inner.problems or RAW_POST_RE.search(_join(text)))
+
+
+def _runs_post(words: List[str], texts: List[str], at: set, subs: List[Tuple[str, int]], cwd: Optional[str],
+               depth: int, earlier: List[Segment], res: Result) -> None:
+    """Block when a shell runs text that holds a gh post: the heredoc and here-string ``texts``,
+    or the output of a substitution in the tokens at the indexes ``at``, which the shell runs as
+    code, as in eval "$(cat <<'EOF' ... EOF)". The output of a substitution may be its heredoc."""
+    texts = texts + [text for text, pos in subs if pos in at]
+    if any(_holds_post(text, cwd, depth, earlier) for text in texts):
+        res.found += 1
+        res.problems.append(f"`{_label(words)}` runs a heredoc or here-string, or the output of a substitution, "
+                            "whose text holds a gh post, which the hook does not check; run the gh command directly")
 
 
 def analyze(command: str, cwd: Optional[str], res: Result, depth: int = 0,
@@ -688,23 +784,37 @@ def analyze(command: str, cwd: Optional[str], res: Result, depth: int = 0,
         words = strip_prefixes(seg.words)
         if not words:
             continue
+        idx = seg.idx[len(seg.words) - len(words):]  # the token index of each word in words
         cmd = os.path.basename(words[0])
-        if cmd in SHELLS:
-            c_at = next((j for j, w in enumerate(words[1:-1], 1) if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", w)), None)
+        if cmd in SHELLS or cmd in ("source", "."):
+            c_at = None
+            if cmd in SHELLS:
+                c_at = next((j for j, w in enumerate(words[1:-1], 1) if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", w)), None)
             if c_at is not None:
+                _runs_post(words, [], {idx[c_at + 1]}, subs, seg.cwd, depth, prior, res)
                 analyze(words[c_at + 1], seg.cwd, res, depth + 1, prior)
                 continue
-            # With no -c and no script argument (or with -s), the shell runs its standard input:
-            # a heredoc or here-string on it, or on the segment that pipes into it.
-            opts = words[1:]
-            if any(re.match(r"^-[A-Za-z]*s[A-Za-z]*$", w) for w in opts) or all(w.startswith("-") for w in opts):
-                texts = seg.stdin + (segs[k - 1].stdin if seg.piped and k > 0 else [])
-                if any(_holds_post(text, seg.cwd, depth, prior) for text in texts):
-                    res.found += 1
-                    res.problems.append(f"`{_label(words)}` runs a heredoc or here-string that holds a gh post, "
-                                        "which the hook does not check; run the gh command directly")
+            if cmd in SHELLS:
+                reads_stdin, script = _shell_script(words)
+            else:
+                script = 1 if len(words) > 1 else None
+                reads_stdin = script is None or words[1] in STDIN_PATHS
+            # The shell runs its script argument, whose text a <(...) substitution makes, or its
+            # standard input: a heredoc, a here-string or a < <(...) redirect on it, or what the
+            # earlier commands of its pipeline write.
+            texts: List[str] = []
+            at = {idx[script]} if script is not None else set()
+            if reads_stdin:
+                texts += seg.stdin
+                at.update(seg.stdin_at)
+                if seg.piped:
+                    for s in segs[seg.pipe_start:k]:
+                        texts += s.stdin
+                        at.update(range(s.first, s.last + 1))
+            _runs_post(words, texts, at, subs, seg.cwd, depth, prior, res)
             continue
         if cmd == "eval":
+            _runs_post(words, [], set(idx[1:]), subs, seg.cwd, depth, prior, res)
             analyze(" ".join(words[1:]), seg.cwd, res, depth + 1, prior)
             continue
         if cmd in EXEC_WRAPPERS:
@@ -776,7 +886,7 @@ def run_hook(raw: str, lint: Optional[Callable[[Job], Optional[str]]] = None) ->
         return ALLOW, ""
     res = Result()
     analyze(command, data.get("cwd") or None, res)
-    if not res.problems and len(RAW_POST_RE.findall(strip_heredoc_bodies(_join(command)))) > res.found:
+    if not res.problems and len(RAW_POST_RE.findall(_join(strip_heredoc_bodies(command)))) > res.found:
         res.problems.append(
             "the command has `gh` with a posting subcommand and a body, comment or title that the hook could not "
             "match to a gh command it checked, as with gh behind a wrapper the hook does not know, in a variable, "
