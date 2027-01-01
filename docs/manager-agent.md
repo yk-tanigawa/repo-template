@@ -128,6 +128,30 @@ The check catches unfinished work; review catches wrong work. Scale the review t
 
 When a deliverable fails review, re-delegate it with a sharper prompt or escalate it to a more capable agent, and record which in the tasks file. Do not relay unverified work as done. Report it as unconfirmed, following "Reporting What Was Done" in `docs/integrity.md`.
 
+### Merging Pull Requests
+
+Before a pull request merges, a reviewer other than its author reviews it at its head commit, and the pull request carries a record of that review. A check that the record names the head, and that the branch contains its base, keeps a pull request from merging on a review or a test run of other code.
+
+**The review record.** The manager posts it from the reviewer's report as a new comment on the pull request, following "Outward-Facing Actions". After the agent line ("Comments Written With an Agent" in `docs/issue-comments.md`), it reads:
+
+```text
+Independent review: <who>, verdict merge|fix first, at <head sha>; <summary>
+make test: passed at <head sha>; <result, such as the counts of passed and skipped>
+Allowed departures: <rule's section>: <departure>; <the person's decision>
+```
+
+- `<who>` names the reviewer by capability or skill, such as "a separate agent, most capable model", or the person who reviewed.
+- The verdict is `merge` or `fix first`. After `fix first`, the author fixes the findings, the reviewer checks the new head, and the manager posts a new record.
+- The sha is the head commit reviewed, at least 7 characters.
+- The `Allowed departures:` line is optional. It lists the one-off allowances the person gave for this pull request ("Departures From a Written Rule").
+- The record reports a review, not progress on an issue, so it has no status word. Each record is a new comment, and the latest one counts.
+
+**Before merging, run `make merge-check PR=<n>`.** It fails unless the latest record says verdict merge at the current head and the branch contains the current head of its base branch. It does not read the `make test` line. `ALLOW_BEHIND=1` accepts a branch behind its base. Use it rarely, and say in the pull request why the base's new commits cannot affect this one. Its row in "Underlying Commands" in `docs/local-development.md` says how it reads the pull request.
+
+**After a rebase.** A rebase makes a new head, so the record needs renewing. Keep the earlier review only when `git range-diff <old base>..<old head> <new base>..<new head>` shows every commit unchanged and `make test` passes at the new head. The review judged the pull request's own changes, which the range-diff shows are the same, and `make test` checks how they combine with the new base. The manager then posts a record at the new head that cites the earlier one, such as `Independent review: <who>, verdict merge, at <new sha>; rebase of the review at <old sha>, range-diff unchanged`. When a commit changed, as when a conflict was resolved, the changed commits go back to the reviewer. When the last verdict was `fix first`, the reviewer confirms the fixes first, whatever the range-diff shows.
+
+**Merge order.** Merge parallel pull requests one at a time. Each merge moves the base of the rest, so rebase the next one only when its turn comes, then renew its record and run `make merge-check`. For a stack, where a pull request's base is another pull request's branch, merge from the bottom up. After the bottom one merges, retarget the next one's base to the branch it merged into, if GitHub has not already done so (`gh pr edit <n> --base <branch>`), rebase it onto that branch, and repeat. `make merge-check` checks each pull request against the base it targets, so run it after the retarget.
+
 ### Departures From a Written Rule
 
 A written rule is an instruction in `AGENTS.md` or in a doc it routes to that is stated as a requirement: a "must", "do not", "always", or "never", or a plain imperative. Examples are the rule in `AGENTS.md` against machine-local absolute paths in tracked files, and the status word on the first line of each progress comment ("Status Words" in `docs/issue-comments.md`). Guidance stated as a preference or a default, such as "prefer", "avoid", "usually", or a default that a project may override, is not a written rule in this sense.
