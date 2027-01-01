@@ -126,31 +126,34 @@ The check catches unfinished work; review catches wrong work. Scale the review t
 - spot checks of claimed facts, quotes, and citations against their sources
 - an independent second review by a different agent, given the work and the docs but not the author's conclusions
 
+Whatever the depth, a pull request also needs a review record before it merges ("Merging Pull Requests").
+
 When a deliverable fails review, re-delegate it with a sharper prompt or escalate it to a more capable agent, and record which in the tasks file. Do not relay unverified work as done. Report it as unconfirmed, following "Reporting What Was Done" in `docs/integrity.md`.
 
 ### Merging Pull Requests
 
-Before a pull request merges, a reviewer other than its author reviews it at its head commit, and the pull request carries a record of that review. A check that the record names the head, and that the branch contains its base, keeps a pull request from merging on a review or a test run of other code.
+Every pull request carries a review record before it merges. The reviewer is someone other than the author: a person, or a fresh subagent given the work and the docs but not the author's conclusions. How deep the review goes still scales with the risk, as "Review in Proportion to the Risk" describes.
 
 **The review record.** The manager posts it from the reviewer's report as a new comment on the pull request, following "Outward-Facing Actions". After the agent line ("Comments Written With an Agent" in `docs/issue-comments.md`), it reads:
 
 ```text
-Independent review: <who>, verdict merge|fix first, at <head sha>; <summary>
-make test: passed at <head sha>; <result, such as the counts of passed and skipped>
+Independent review: <who>, verdict <merge or fix first>, at <head sha>; <summary>
+<test targets>: passed at <head sha>; <result, such as the counts of passed and skipped>
 Allowed departures: <rule's section>: <departure>; <the person's decision>
 ```
 
 - `<who>` names the reviewer by capability or skill, such as "a separate agent, most capable model", or the person who reviewed.
-- The verdict is `merge` or `fix first`. After `fix first`, the author fixes the findings, the reviewer checks the new head, and the manager posts a new record.
+- The verdict is one word or phrase, `merge` or `fix first`. After `fix first`, the author fixes the findings, the reviewer checks the new head, and the manager posts a new record.
 - The sha is the head commit reviewed, at least 7 characters.
-- The `Allowed departures:` line is optional. It lists the one-off allowances the person gave for this pull request ("Departures From a Written Rule").
+- The test line names each target that ran at the head, such as `make test, make pytest-all: passed at 1a2b3c4; ...`. The full run, `make pytest-all`, runs before a merge ("Keeping the Test Suite Fast" in `docs/testing-guide.md`).
+- The `Allowed departures:` line is the one place where a one-off allowance for this pull request is recorded ("Departures From a Written Rule"). Leave it out when there is none.
 - The record reports a review, not progress on an issue, so it has no status word. Each record is a new comment, and the latest one counts.
 
-**Before merging, run `make merge-check PR=<n>`.** It fails unless the latest record says verdict merge at the current head and the branch contains the current head of its base branch. It does not read the `make test` line. `ALLOW_BEHIND=1` accepts a branch behind its base. Use it rarely, and say in the pull request why the base's new commits cannot affect this one. Its row in "Underlying Commands" in `docs/local-development.md` says how it reads the pull request.
+**Before merging, run `make merge-check PR=<n>`.** It reports the pull request not ready unless the latest record says verdict merge at the current head, the branch contains the current head of its base branch, and, for a stacked pull request, the pull request below it is still open. Its row in "Underlying Commands" in `docs/local-development.md` lists which comments count and how it reads them. The check confirms that a record exists and names the head. It does not prove who reviewed, because the author's and the reviewer's comments often come from the same account, and it does not read the test line or the `Allowed departures:` line. `ALLOW_BEHIND=1` accepts a branch behind its base; use it rarely, and say in the pull request why the base's new commits cannot affect this one. When the pull request is ready, merge with the command the check prints, `gh pr merge <n> --match-head-commit <sha>`, which names the head it checked, so a push after the check makes the merge fail.
 
-**After a rebase.** A rebase makes a new head, so the record needs renewing. Keep the earlier review only when `git range-diff <old base>..<old head> <new base>..<new head>` shows every commit unchanged and `make test` passes at the new head. The review judged the pull request's own changes, which the range-diff shows are the same, and `make test` checks how they combine with the new base. The manager then posts a record at the new head that cites the earlier one, such as `Independent review: <who>, verdict merge, at <new sha>; rebase of the review at <old sha>, range-diff unchanged`. When a commit changed, as when a conflict was resolved, the changed commits go back to the reviewer. When the last verdict was `fix first`, the reviewer confirms the fixes first, whatever the range-diff shows.
+**After a rebase.** A rebase makes a new head, so the record needs renewing. Keep the earlier review only when `git range-diff <old base>..<old head> <new base>..<new head>` shows every commit unchanged and the test targets, `make pytest-all` among them, pass at the new head. The review judged the pull request's own changes, which the range-diff shows are the same, and the tests check how they combine with the new base. The manager then posts a record at the new head that cites the earlier one, such as `Independent review: <who>, verdict merge, at <new sha>; rebase of the review at <old sha>, range-diff unchanged`. When a commit changed, as when a conflict was resolved, the changed commits go back to the reviewer. When the last verdict was `fix first`, the reviewer confirms the fixes first, whatever the range-diff shows.
 
-**Merge order.** Merge parallel pull requests one at a time. Each merge moves the base of the rest, so rebase the next one only when its turn comes, then renew its record and run `make merge-check`. For a stack, where a pull request's base is another pull request's branch, merge from the bottom up. After the bottom one merges, retarget the next one's base to the branch it merged into, if GitHub has not already done so (`gh pr edit <n> --base <branch>`), rebase it onto that branch, and repeat. `make merge-check` checks each pull request against the base it targets, so run it after the retarget.
+**Merge order.** Merge parallel pull requests one at a time. Each merge moves the base of the rest, so rebase the next one only when its turn comes, then renew its record and run `make merge-check`. For a stack, where a pull request's base is another pull request's branch, merge from the bottom up. After the bottom one merges, retarget the next one's base to the branch it merged into, if GitHub has not already done so (`gh pr edit <n> --base <branch>`), rebase it onto that branch, and repeat.
 
 ### Departures From a Written Rule
 
