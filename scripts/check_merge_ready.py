@@ -23,10 +23,10 @@ It reports the pull request not ready unless:
   (the compare API's behind_by is 0). --allow-behind (ALLOW_BEHIND=1)
   accepts a branch behind its base and prints both shas.
 - stacked-base: when the base is not the default branch, no pull request of
-  this repository whose head is the base branch is merged or closed while
-  none is open (gh pr list --head <base> --state all). A merged or closed
-  one means this pull request needs retargeting; an open one gets a note
-  that the stack merges from the bottom up.
+  this repository has the base branch as its head (gh pr list --head
+  <base> --state all). An open one means the stack merges from the bottom
+  up, so that one merges first; a merged or closed one means this pull
+  request needs retargeting. A base with no pull request gets a note.
 - review-record: the latest review record is at the head commit and says
   verdict merge. A review record is a line that starts with
   "Independent review:", in the form
@@ -45,11 +45,13 @@ It reports the pull request not ready unless:
   the head; it cannot tell who reviewed.
 
 When it is ready, it prints the merge command with the head it checked,
-  gh pr merge N --match-head-commit <sha>
-so a push after the check makes the merge fail.
+  gh pr merge N --merge --match-head-commit <sha>
+so the merge makes a merge commit, and a push after the check makes the
+merge fail.
 
 Exit status: 0 ready, 1 not ready (the reasons are printed), 2 on a usage
-error or a failed or unreadable gh call.
+error or a failed or unreadable gh call. Through make, any failure makes
+make exit 2; its "Error 1" or "Error 2" line gives the script's status.
 
   --self-test  run the checks against a stub gh on PATH; no network
 """
@@ -191,9 +193,11 @@ def check(pr, compare, default_branch, base_prs=(), allow_behind=False):
                and not p.get("isCrossRepository")]
         open_prs = [p for p in own if p.get("state") == "OPEN"]
         if open_prs:
-            notes.append(f"[stacked-base] the base {base} is the branch of #{open_prs[0].get('number')}; "
-                         f"a stack merges from the bottom up, so merge #{open_prs[0].get('number')} "
-                         f"first, then retarget this pull request")
+            lower = open_prs[0].get("number")
+            findings.append(("stacked-base",
+                             f"the base {base} is the branch of #{lower}, which is still open; "
+                             f"a stack merges from the bottom up, so merge #{lower} first, then "
+                             f"retarget this pull request"))
         elif own:
             done = own[-1]
             findings.append(("stacked-base",
@@ -314,7 +318,7 @@ def main(argv=None):
     base_sha = ((compare.get("base_commit") or {}).get("sha") or "")[:12]
     contains = f", which contains {base} at {base_sha}" if compare.get("behind_by") == 0 else ""
     print(f"{label}: ready to merge into {base} at {head[:12]}{contains}")
-    print(f"{label}: merge with: gh pr merge {args.pr} --match-head-commit {head}")
+    print(f"{label}: merge with: gh pr merge {args.pr} --merge --match-head-commit {head}")
     return 0
 
 
@@ -424,7 +428,7 @@ def self_test():
                 print(f"ok: {name}")
 
         ready = "ready to merge into main at " + HEAD[:12]
-        merge_cmd = f"gh pr merge 7 --match-head-commit {HEAD}"
+        merge_cmd = f"gh pr merge 7 --merge --match-head-commit {HEAD}"
         malformed = "does not follow the form"
 
         # The three checks.
@@ -530,10 +534,10 @@ def self_test():
         # Stacked pull requests.
         lower = {"number": 6, "state": "OPEN", "headRefName": "feat/lower-step",
                  "isCrossRepository": False}
-        run("a stacked pull request is compared with its base branch, with a bottom-up note",
-            _pr(_record(), base="feat/lower-step"), _cmp(), prlist=[lower],
-            want=["ready to merge into feat/lower-step", "which contains feat/lower-step",
-                  "#6", "bottom up"],
+        run("a stacked pull request whose base's pull request is open is not ready",
+            _pr(_record(), base="feat/lower-step"), _cmp(), prlist=[lower], want_status=1,
+            want=["#6, which is still open", "merge #6 first", "not ready"],
+            not_want=["gh pr merge", "merge with:", f"feat/lower-step at {HEAD[:12]}"],
             want_calls=[f"compare/feat/lower-step...{HEAD}?per_page=1",
                         '"pr", "list", "--head", "feat/lower-step"'])
         run("a stacked pull request behind its base branch is not ready",
@@ -546,11 +550,12 @@ def self_test():
                 want=[f"#6, which is {state.lower()}", "retarget"])
         run("an open pull request for the base wins over an older closed one",
             _pr(_record(), base="feat/lower-step"), _cmp(),
-            prlist=[dict(lower, number=5, state="CLOSED"), lower], want=["#6", "bottom up"])
+            prlist=[dict(lower, number=5, state="CLOSED"), lower], want_status=1,
+            want=["merge #6 first"], not_want=["#5"])
         run("a pull request from a fork with the base's name is not the base's",
             _pr(_record(), base="feat/lower-step"), _cmp(),
             prlist=[dict(lower, state="MERGED", isCrossRepository=True)],
-            want=["ready to merge into feat/lower-step"], not_want=["retarget"])
+            want=["ready to merge into feat/lower-step", merge_cmd], not_want=["retarget"])
         run("a base branch that is not the default and has no pull request is noted",
             _pr(_record(), base="release"), _cmp(), want=["ready to merge into release",
                                                           "not the default branch"])
