@@ -55,8 +55,10 @@
 # what the job check reads (the self-test uses all three). The detection
 # (auto) takes Slurm when squeue is on PATH, else Grid Engine when qstat is.
 # A qstat that is not Grid Engine, such as that of PBS or Torque, does not
-# print Grid Engine's job list, so every clean, merged worktree is kept, with
-# a note that names GIT_CLEANUP_SCHEDULER=none, which turns the check off.
+# print Grid Engine's job list, so while any job is listed, every clean,
+# merged worktree is kept, with a note that names GIT_CLEANUP_SCHEDULER=none,
+# which turns the check off. With no jobs, it prints nothing, which passes as
+# an empty list.
 #
 # Leftover directories: directories directly under
 # <main worktree>/.claude/worktrees/ that git does not list as worktrees, such
@@ -340,9 +342,14 @@ refresh_jobs() {
                     # A job that ended since `qstat -u` is no longer in use.
                     # It is not cached, so the next check asks about it again.
                     # Grid Engine versions differ in which stream they say so
-                    # on, so both are searched, and the reason for any other
-                    # failure falls back to standard output.
-                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then
+                    # on. Standard error is searched first; standard output
+                    # only when standard error is empty, and only for a line
+                    # that starts "Following jobs do not exist", so that job
+                    # text printed before an error cannot pass for it. The
+                    # reason for any other failure falls back to standard
+                    # output.
+                    if grep -qi 'do not exist' "$err" 2>/dev/null \
+                        || { [ ! -s "$err" ] && grep -qi '^Following jobs do not exist' "$f.tmp" 2>/dev/null; }; then
                         rm -f "$f.tmp"; ended=1; continue
                     fi
                     why="$(first_line "$err")"
@@ -1767,18 +1774,27 @@ EOF
     # bin-sge3: job 900 is listed, and `qstat -j 900` says on standard
     # output, not standard error, that it does not exist. With
     # STUB_QSTAT=fail, job 901 is listed too, and `qstat -j 901` fails with
-    # its message on standard output. bin-pbs: a PBS/Torque qstat, whose
-    # list starts with a blank line and has a "Job ID" header. wt-sge-out is
-    # a clean, merged worktree that no job uses.
+    # its message on standard output. With STUB_QSTAT=noise, only job 902 is
+    # listed, and `qstat -j 902` fails with an error on standard error after
+    # printing job text that contains "do not exist". bin-pbs: a PBS/Torque
+    # qstat, whose list starts with a blank line and has a "Job ID" header;
+    # with STUB_QSTAT=empty, it lists no jobs and prints nothing, as PBS
+    # does. wt-sge-out is a clean, merged worktree that no job uses.
     (
         set -e
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-sge-out" main
         mkdir -p "$tmp/bin-sge3" "$tmp/bin-pbs"
         cat > "$tmp/bin-sge3/qstat" <<'EOF'
 #!/bin/sh
-if [ "$1" = -u ]; then
+if [ "$1" = -u ] && [ "${STUB_QSTAT:-}" = noise ]; then
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    902 0.5 c u r\n'
+elif [ "$1" = -u ]; then
     printf 'job-ID  prior  name  user  state\n------------------------------\n    900 0.5 a u r\n'
     if [ "${STUB_QSTAT:-}" = fail ]; then printf '    901 0.5 b u r\n'; fi
+elif [ "$1" = -j ] && [ "$2" = 902 ]; then
+    printf 'job_number:  902\njob_name:  files that do not exist\n'
+    echo 'error: unable to contact qmaster' >&2
+    exit 1
 elif [ "$1" = -j ] && [ "$2" = 900 ]; then
     printf 'Following jobs do not exist: \n900\n'
     exit 1
@@ -1789,6 +1805,7 @@ fi
 EOF
         cat > "$tmp/bin-pbs/qstat" <<'EOF'
 #!/bin/sh
+if [ "${STUB_QSTAT:-}" = empty ]; then exit 0; fi
 printf '\nJob ID                    Name             User            Time Use S Queue\n'
 printf '%s\n' '------------------------- ---------------- --------------- -------- - -----'
 printf '1234.server               job1             u               00:00:01 R batch\n'
@@ -1804,6 +1821,8 @@ EOF
     out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=fail bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "a failing qstat -j is reported with its standard output" 'note: listing your batch jobs failed \(qstat -j 901 failed: error: unable to contact qmaster\)'
     expect "clean, merged worktrees are kept" 'KEEP    .*/wt-sge-out  .*could not list your batch jobs'
+    out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=noise bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "job text on standard output that says \"do not exist\" does not make a failed job count as ended" 'note: listing your batch jobs failed \(qstat -j 902 failed: error: unable to contact qmaster\)'
 
     echo "in use: a qstat that is not Grid Engine (PBS/Torque output):"
     out="$(PATH="$tmp/bin-pbs:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
@@ -1814,6 +1833,14 @@ EOF
         echo "  FAIL  the KEEP line still says to rerun"; fails=$((fails + 1))
     else
         echo "  ok    the KEEP line does not say to rerun"
+    fi
+    out="$(PATH="$tmp/bin-pbs:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=empty bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "with no jobs, its empty list passes as an empty Grid Engine list" 'batch jobs: 0 running or pending job\(s\) of .* checked with qstat'
+    expect "and its worktree is deleted" 'DELETE  .*/wt-sge-out  \[\(detached\)\] clean, all commits in origin/main$'
+    if grep -q 'does not look like Grid Engine' <<<"$out"; then
+        echo "  FAIL  the note appears with no jobs"; fails=$((fails + 1))
+    else
+        echo "  ok    no note with no jobs"
     fi
 
     # A stub git in front of the real one. For a worktree named wt-fail-*,
