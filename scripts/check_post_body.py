@@ -2,7 +2,7 @@
 """Check an issue, pull request, or comment draft before posting it.
 
 Usage:
-    scripts/check_post_body.py FILE --kind comment|pr|issue [--closes] [--no-status]
+    scripts/check_post_body.py FILE --kind comment|pr|issue|title [--closes] [--no-status]
     scripts/check_post_body.py --self-test
 
 `make post-lint FILE=<path> KIND=comment|pr|issue [CLOSES=1] [NO_STATUS=1]` runs
@@ -11,29 +11,35 @@ From the Command Line" in docs/issue-comments.md. Each finding prints as
 
     <file>:<line>: [<check>] <message> (see "<section>" in <doc>)
 
-and names the doc section that states the rule. The checks:
+and names the doc sections that state the rule. The checks:
 
   [agent-line]   KIND=comment: the first line says an agent wrote the comment,
                  such as "Written with Claude Code".
-  [status-word]  KIND=comment: the line after the agent line starts with a
-                 status word from the table under "Status Words" in
+  [status-word]  KIND=comment: the line right after the agent line starts
+                 with a status word from the table under "Status Words" in
                  docs/issue-comments.md, read from the doc at run time.
                  --no-status, or a line <!-- post-lint: no-status --> outside
                  a code fence, skips it for a comment that is not a progress
                  comment. The other checks ignore that line.
-  [follow-up]    with --closes, or in a comment whose status word is `done`:
-                 a line outside code that names follow-up work without an
-                 issue number (#N). A word heuristic ("follow-up", "open a new
-                 issue", "left for", "deferred", "later PR"); it skips lines
-                 that say there is no follow-up and misses other wording.
+  [follow-up]    when the post closes an issue (--closes, or for KIND=pr a
+                 GitHub closing keyword such as "Fixes #4"), or in a comment
+                 whose status word is `done`: a line outside code that names
+                 follow-up work without a link to an issue (#N, owner/repo#N,
+                 or an issue or pull request URL). A word heuristic
+                 ("follow-up", "open a new issue", "left for", "deferred",
+                 "later PR", a "Remaining:" bullet); it skips lines that say
+                 there is none and misses other wording.
   [private-name] a name listed in POST_LINT_PRIVATE_NAMES (space- or
                  comma-separated owner/repo or repo; make exports it from
                  .env.local). With none set, the check is skipped and a note
                  line says so.
   [local-path]   an absolute path into a home folder (/Users/<name>,
-                 /home/<name>, C:\\Users\\<name>) or a macOS temporary folder
-                 (/private/tmp, /private/var, /var/folders). Placeholder names
-                 such as /Users/you are skipped.
+                 /home/<name>, C:\\Users\\<name>, also as a file:// URL) or a
+                 macOS temporary folder (/private/tmp, /private/var,
+                 /var/folders). Placeholder names such as /Users/you are
+                 skipped.
+
+KIND=title checks a title, for private names and local paths only.
 
 Exit status: 0 clean, 1 findings, 2 usage error. Standard library only.
 """
@@ -51,19 +57,19 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-KINDS = ("comment", "pr", "issue")
+KINDS = ("comment", "pr", "issue", "title")
 IC = "docs/issue-comments.md"
 WG = "docs/writing-guide.md"
 NAMES_VAR = "POST_LINT_PRIVATE_NAMES"
 MARKER = "<!-- post-lint: no-status -->"
 
-# check -> (doc, section) that states the rule
+# check -> the (doc, section) pairs that state the rule
 SECTIONS = {
-    "agent-line": (IC, "Comments Written With an Agent"),
-    "status-word": (IC, "Status Words"),
-    "follow-up": (IC, "Status Words"),
-    "private-name": (WG, "References Involving a Private Repository"),
-    "local-path": (IC, "Content Rules"),
+    "agent-line": [(IC, "Comments Written With an Agent")],
+    "status-word": [(IC, "Status Words")],
+    "follow-up": [(IC, "Status Words")],
+    "private-name": [(WG, "References Involving a Private Repository")],
+    "local-path": [(IC, "Content Rules"), (WG, "Links and Paths")],
 }
 
 AGENT_RE = re.compile(r"^[*_]*(?:Written|Drafted|Posted|Generated)\s+(?:with|by)\s+\S")
@@ -72,9 +78,14 @@ FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 CODE_SPAN_RE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 STATUS_CELL_RE = re.compile(r"^\|\s*`([a-z_]+)`\s*\|")
-ISSUE_REF_RE = re.compile(r"(?<![\w&/])#\d+\b")
+# A link to an issue: #N, owner/repo#N, or an issue or pull request URL.
+ISSUE_REF_RE = re.compile(r"(?<![\w&/.:-])(?:[\w.-]+/[\w.-]+)?#\d+\b|https?://\S+/(?:issues|pull)/\d+")
+# GitHub's closing keywords in a pull request description, such as "Fixes #4" or "Closes: octo/repo#4".
+CLOSING_RE = re.compile(r"(?<![\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?::\s*|\s+)(?:[\w.-]+/[\w.-]+)?#\d+\b",
+                        re.IGNORECASE)
 FOLLOW_UP_RE = re.compile(
-    r"\bfollow[- ]?ups?\b"
+    r"^\s*(?:[-*+]\s+)?[*_]*Remaining\b[*_]*\s*:"
+    r"|\bfollow[- ]?ups?\b"
     r"|\b(?:open|opens|opened|file|files|filed)\s+(?:a\s+)?(?:new|separate|another)\s+issue\b"
     r"|\bleft for\b|\bdeferred\b|\blater (?:PR|pull request)\b",
     re.IGNORECASE,
@@ -83,13 +94,14 @@ NO_FOLLOW_UP_RE = re.compile(
     r"\b(?:no|zero|without)\s+(?:other |further |more |remaining |additional )*follow[- ]?ups?\b"
     r"|\bnothing\s+(?:else\s+)?(?:is\s+)?(?:left|remains|to follow[- ]?up)\b"
     r"|\bfollow[- ]?ups?\s+(?:is |are )?(?:none|not (?:needed|required))\b"
-    r"|\bneeds no follow[- ]?up\b",
+    r"|\bneeds no follow[- ]?up\b"
+    r"|\bRemaining[*_]*\s*:[*_]*\s*(?:none|nothing|n/?a)\b",
     re.IGNORECASE,
 )
 PLACEHOLDER_USERS = {"you", "me", "user", "username", "name", "example", "yourname", "your-name", "someone"}
-HOME_RE = re.compile(r"(?<![\w.:/~-])(?:/Users/|/home/)([A-Za-z0-9._-]+)")
-WIN_HOME_RE = re.compile(r"\b[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)")
-TMP_RE = re.compile(r"(?<![\w.:/~-])(?:/private/(?:tmp|var)/|/var/folders/)")
+HOME_RE = re.compile(r"(?<![\w.:/~-])(?:file://)?(?:/Users/|/home/)([A-Za-z0-9._-]+)")
+WIN_HOME_RE = re.compile(r"(?<![\w/])(?:file:///)?[A-Za-z]:[\\/]Users[\\/]([A-Za-z0-9._-]+)")
+TMP_RE = re.compile(r"(?<![\w.:/~-])(?:file://)?(?:/private/(?:tmp|var)/|/var/folders/)")
 NAME_ENTRY_RE = re.compile(r"^(?:[A-Za-z0-9-]+/)?([A-Za-z0-9._-]+)$")
 
 
@@ -102,8 +114,8 @@ class Finding:
         self.line, self.check, self.message = line, check, message
 
     def render(self, name: str) -> str:
-        doc, section = SECTIONS[self.check]
-        return f'{name}:{self.line}: [{self.check}] {self.message} (see "{section}" in {doc})'
+        cited = " and ".join(f'"{section}" in {doc}' for doc, section in SECTIONS[self.check])
+        return f"{name}:{self.line}: [{self.check}] {self.message} (see {cited})"
 
     def __repr__(self) -> str:
         return f"Finding({self.line}, {self.check!r})"
@@ -207,7 +219,9 @@ def check(text: str, kind: str, *, closes: bool = False, no_status: bool = False
                                f"start the line after the agent line with a status word ({', '.join(statuses)}); "
                                f"for a comment that is not a progress comment, pass NO_STATUS=1 or add the line {MARKER}"))
 
-    follow_ups = closes or status == "done"
+    if kind == "pr" and not closes:
+        closes = any(CLOSING_RE.search(CODE_SPAN_RE.sub(" ", ln)) for ln, f in zip(lines, fenced) if not f)
+    follow_ups = kind != "title" and (closes or status == "done")
     patterns = [(n, name_re(n)) for n in (names or [])]
     for n, line in enumerate(lines, 1):
         if MARKER_RE.match(line) and not fenced[n - 1]:
@@ -241,7 +255,7 @@ def run(argv: list[str], env: dict[str, str] | None = None, root: Path = REPO_RO
                                  description="Check an issue, pull request, or comment draft before posting it.")
     ap.add_argument("file", nargs="?")
     ap.add_argument("--kind", choices=KINDS)
-    ap.add_argument("--closes", action="store_true", help="the post closes an issue")
+    ap.add_argument("--closes", action="store_true", help="the post closes an issue (automatic for a PR body with a closing keyword)")
     ap.add_argument("--no-status", action="store_true", help="the comment is not a progress comment")
     ap.add_argument("--self-test", action="store_true", help="run the self-test on fixtures")
     try:
@@ -251,7 +265,7 @@ def run(argv: list[str], env: dict[str, str] | None = None, root: Path = REPO_RO
     if args.self_test:
         return self_test()
     if not args.file or not args.kind:
-        print("Usage: make post-lint FILE=<path> KIND=comment|pr|issue [CLOSES=1] [NO_STATUS=1]", file=sys.stderr)
+        print("Usage: make post-lint FILE=<path> KIND=comment|pr|issue|title [CLOSES=1] [NO_STATUS=1]", file=sys.stderr)
         return 2
     path = Path(args.file)
     try:
@@ -307,21 +321,25 @@ def self_test() -> int:
     expect("status words read from the doc", statuses[:2] == ["todo", "in_progress"] and "done" in statuses, statuses)
 
     # Each cited section exists in its doc, so a renamed heading fails here.
-    for check_name, (doc, section) in SECTIONS.items():
-        heads = [m.group(2).strip() for m in map(HEADING_RE.match, (REPO_ROOT / doc).read_text(encoding="utf-8").splitlines()) if m]
-        expect(f"section of {check_name} exists", section in heads, f'"{section}" in {doc}')
+    for check_name, cited in SECTIONS.items():
+        for doc, section in cited:
+            heads = [m.group(2).strip() for m in map(HEADING_RE.match, (REPO_ROOT / doc).read_text(encoding="utf-8").splitlines()) if m]
+            expect(f"section of {check_name} exists", section in heads, f'"{section}" in {doc}')
 
     def c(text: str, kind: str = "comment", **kw: object) -> list[tuple[int, str]]:
         kw.setdefault("statuses", statuses)
         return rules(check(text, kind, **kw))  # type: ignore[arg-type]
 
-    # agent-line and status-word
+    # agent-line and status-word: the agent line first, the status line right after it
     expect("clean progress comment", c(GOOD_COMMENT) == [], c(GOOD_COMMENT))
     expect("bold agent line and code-span status", c("**Written with Claude Code**\n\n`done`: merged.\n") == [])
     expect("other agent wording", c("Drafted by Codex\n\ntodo: agreed.\n") == [])
     expect("missing agent line", c("in_review: waiting on @owner.\n") == [(1, "agent-line")])
+    expect("status line before the agent line", c("todo: x\nWritten with Claude Code\n") == [(1, "agent-line")])
     expect("agent line after blank lines", c("\n\nWritten with Claude Code\ntodo: x\n") == [])
     expect("missing status word", c("Written with Claude Code\n\nI made some changes.\n") == [(3, "status-word")])
+    expect("status word not directly after the agent line",
+           c("Written with Claude Code\nSome notes.\ntodo: x\n") == [(2, "status-word")])
     expect("unknown status word", c("Written with Claude Code\nwip: working\n") == [(2, "status-word")])
     expect("status word glued to more letters", c("Written with Claude Code\ndoneish: x\n") == [(2, "status-word")])
     expect("agent line only", c("Written with Claude Code\n") == [(1, "status-word")])
@@ -334,20 +352,37 @@ def self_test() -> int:
     fenced_marker = f"Written with Claude Code\nSee below.\n```\n{MARKER}\n```\n"
     expect("marker inside a fence does not count", c(fenced_marker) == [(2, "status-word")], c(fenced_marker))
     expect("status word is for comments only", c("Some issue text.\n", "issue") == [])
-    expect("agent line is for comments only", c("Fixes #1.\n", "pr") == [])
+    expect("agent line is for comments only", c("Fixes a bug.\n", "pr") == [])
     expect("no status words for a comment", _raises(lambda: check("x\n", "comment")))
 
     # follow-up
     closing = "Written with Claude Code\ndone: #12 merged.\n\n- Follow-up: rename the target.\n"
     expect("done comment with an unlinked follow-up", c(closing) == [(4, "follow-up")], c(closing))
     expect("done comment with a linked follow-up", c(closing.replace("target.", "target (#13).")) == [])
+    expect("linked as owner/repo#N", c(closing.replace("target.", "target (octo/other#13).")) == [])
+    expect("linked as an issue URL", c(closing.replace("target.", "target, https://github.com/o/r/issues/13")) == [])
+    expect("linked as a pull request URL", c(closing.replace("target.", "target, https://github.com/o/r/pull/14")) == [])
     expect("negated follow-up", c("Written with Claude Code\ndone: merged. No other follow-up remains.\n") == [])
     expect("follow-up in a code span", c("Written with Claude Code\ndone: added `follow-up` label.\n") == [])
     expect("follow-up inside a fence", c("Written with Claude Code\ndone: x\n```\nleft for later\n```\n") == [])
     expect("follow-up without closing", c("Written with Claude Code\nin_progress: @a works. Deferred: docs.\n") == [])
-    expect("--closes on a PR body", c("Fixes #4.\n\nThe docs are deferred to a later PR.\n", "pr", closes=True) == [(3, "follow-up")])
+    remaining = "Written with Claude Code\ndone: merged.\n\n- Remaining: run the target in CI.\n"
+    expect("Remaining bullet in a done comment", c(remaining) == [(4, "follow-up")], c(remaining))
+    expect("bold Remaining bullet", c(remaining.replace("- Remaining:", "- **Remaining:**")) == [(4, "follow-up")])
+    expect("Remaining bullet with an issue link", c(remaining.replace("CI.", "CI (#7).")) == [])
+    expect("Remaining: none", c("Written with Claude Code\ndone: merged.\n- Remaining: none.\n") == [])
+    expect("Remaining bullet while in progress", c(remaining.replace("done:", "in_progress: @a works;")) == [])
+    expect("--closes on a PR body", c("Part of #4.\n\nThe docs are deferred to a later PR.\n", "pr", closes=True) == [(3, "follow-up")])
     expect("--closes with an issue link", c("Fixes #4.\n\nDocs deferred to #5.\n", "pr", closes=True) == [])
     expect("a URL anchor is not an issue link", c("Fixes #4.\nDeferred: see https://x.org/a#5\n", "pr", closes=True) == [(2, "follow-up")])
+    for text in ("Fixes #4.", "Closes: #4", "RESOLVED #4", "fixed octo/repo#4", "Resolves #3, resolves #4"):
+        got = c(f"{text}\n\nThe docs are deferred.\n", "pr")
+        expect(f"closing keyword {text!r} in a PR body", got == [(3, "follow-up")], got)
+    for text in ("Part of #4.", "Fixes the parser in #4.", "Closes nothing.", "prefixes #4"):
+        got = c(f"{text}\n\nThe docs are deferred.\n", "pr")
+        expect(f"no closing keyword in {text!r}", got == [], got)
+    expect("closing keyword inside a code span", c("Use `Fixes #4` to close.\nDocs deferred.\n", "pr") == [])
+    expect("closing keyword in an issue body does not close", c("Fixes #4.\nDocs deferred.\n", "issue") == [])
 
     # private-name
     names = private_names("octo/secret-lab, other-private")
@@ -362,29 +397,42 @@ def self_test() -> int:
 
     # local-path
     for text, hit in (("/Users/alice/repo/x.md", True), ("see `/home/bob/data`", True), ("C:\\Users\\carol\\x", True),
-                      ("/private/tmp/claude-1/x.md", True), ("/var/folders/ab/T/x", True),
+                      ("C:/Users/carol/x", True), ("file:///Users/alice/x.html", True),
+                      ("<file:///home/bob/x>", True), ("file:///C:/Users/carol/x", True),
+                      ("/private/tmp/claude-1/x.md", True), ("/var/folders/ab/T/x", True), ("file:///private/tmp/x", True),
                       ("/Users/you/project", False), ("/home/user/.claude", False), ("/home/<user>/x", False),
                       ("https://example.org/home/alice", False), ("docs/local-development.md", False),
                       ("~/repo and $HOME/x", False), ("/tmp/x", False)):
         got = c(text, "pr")
-        expect(f"local path in {text!r}", bool(got) == hit and all(r == "local-path" for _, r in got), got)
+        expect(f"local path in {text!r}", len(got) == (1 if hit else 0) and all(r == "local-path" for _, r in got), got)
+
+    # KIND=title: only private names and local paths
+    expect("clean title", c("Add make post-lint", "title", names=names) == [])
+    expect("title with a local path", c("Fix /Users/alice/x", "title") == [(1, "local-path")])
+    expect("title with a private name", c("Port from secret-lab", "title", names=names) == [(1, "private-name")])
+    expect("title needs no agent line or status word", c("todo", "title") == [])
+    expect("title with a follow-up word", c("Deferred: docs", "title", closes=True) == [])
 
     # line numbers and rendering
     f = check("a\n\nb /Users/alice/x\n", "issue")[0]
-    expect("render names the line and section", f.render("d.md") == "d.md:3: [local-path] absolute local path "
-           "'/Users/alice'; use a repository-relative path (see \"Content Rules\" in docs/issue-comments.md)", f.render("d.md"))
+    expect("render names the line and sections", f.render("d.md") == "d.md:3: [local-path] absolute local path "
+           "'/Users/alice'; use a repository-relative path (see \"Content Rules\" in docs/issue-comments.md and "
+           "\"Links and Paths\" in docs/writing-guide.md)", f.render("d.md"))
 
     # command line: exit status and the note line
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
-        good, bad = t / "good.md", t / "bad.md"
+        good, bad, pr = t / "good.md", t / "bad.md", t / "pr.md"
         good.write_text(GOOD_COMMENT, encoding="utf-8")
         bad.write_text("in_review: see octo/secret-lab\n", encoding="utf-8")
+        pr.write_text("Fixes #4.\n\nThe docs are deferred.\n", encoding="utf-8")
         for label, argv, env, code, needle in (
                 ("clean file", [str(good), "--kind", "comment"], {}, 0, "post-lint: OK"),
                 ("note when no names are set", [str(good), "--kind", "comment"], {}, 0, f"{NAMES_VAR} is not set"),
                 ("findings", [str(bad), "--kind", "comment"], {NAMES_VAR: "octo/secret-lab"}, 1, "[private-name]"),
                 ("no note when names are set", [str(good), "--kind", "comment"], {NAMES_VAR: "x"}, 0, "!is not set"),
+                ("closing keyword without --closes", [str(pr), "--kind", "pr"], {}, 1, "[follow-up]"),
+                ("title kind", [str(good), "--kind", "title"], {}, 0, "post-lint: OK"),
                 ("missing file", [str(t / "none.md"), "--kind", "pr"], {}, 2, ""),
                 ("missing kind", [str(good)], {}, 2, ""),
                 ("bad kind", [str(good), "--kind", "tweet"], {}, 2, ""),
@@ -436,11 +484,18 @@ def hook_self_test() -> tuple[list[str], int]:
         good, bad = t / "good.md", t / "bad.md"
         good.write_text(GOOD_COMMENT, encoding="utf-8")
         bad.write_text("in_review: no agent line\n", encoding="utf-8")
-        calls: list[tuple[str, str, bool]] = []
+        calls: list[tuple[str, str, bool, bool]] = []
 
-        def stub(path: Path, kind: str, closes: bool) -> str | None:
-            calls.append((path.name, kind, closes))
-            return "stub finding" if path.name == "bad.md" else None
+        def stub(job: "hook.Job") -> str | None:
+            name = job.path.name if job.path else f"title:{job.text}"
+            calls.append((name, job.kind, job.closes, job.no_status))
+            return "stub finding" if name == "bad.md" or "/Users/alice" in name else None
+
+        def J(name: str, kind: str, closes: bool = False, no_status: bool = False) -> tuple[str, str, bool, bool]:
+            return (name, kind, closes, no_status)
+
+        def T(text: str) -> tuple[str, str, bool, bool]:
+            return (f"title:{text}", "title", False, False)
 
         def decide(command: str, tool: str = "Bash", cwd: str | None = tmp) -> tuple[int, str]:
             calls.clear()
@@ -448,24 +503,49 @@ def hook_self_test() -> tuple[list[str], int]:
                        "hook_event_name": "PreToolUse"}
             return hook.run_hook(json.dumps(payload), lint=stub)
 
+        g = str(good)
         allow = (
             ("not a gh command", "ls -la", []),
             ("another tool", None, []),
             ("gh pr view", "gh pr view 3 --json body", []),
+            ("gh issue view -c", "gh issue view 3 -c", []),
             ("gh issue edit without a body", "gh issue edit 3 --add-label bug", []),
             ("gh api read", "gh api repos/o/r/issues/3/comments", []),
+            ("gh api label", "gh api repos/o/r/labels -f name=x -f color=fff", []),
+            ("gh api body outside issues and pull requests", "gh api repos/o/r/releases -f body=notes", []),
+            ("close without a comment", "gh issue close 3", []),
             ("heredoc commit message naming gh", "git commit -F - <<'EOF'\ngh pr comment 1 --body 'x'\nEOF", []),
             ("commit message in $(cat <<EOF)", "git commit -m \"$(cat <<'EOF'\nDon't block this.\ngh pr comment 1 --body x\nEOF\n)\"", []),
-            ("gh in a quoted argument", "echo 'gh pr comment 1 --body x'", []),
-            ("clean body file", f"gh issue comment 3 --body-file {good}", [("good.md", "comment", False)]),
-            ("relative body file", "gh pr create --title T --body-file good.md", [("good.md", "pr", False)]),
-            ("short -F and = forms", f"gh issue create -F {good} && gh pr edit 2 --body-file={good}",
-             [("good.md", "issue", False), ("good.md", "pr", False)]),
-            ("cd before a relative file", f"cd {tmp} && gh issue comment 3 -R o/r --body-file good.md", [("good.md", "comment", False)]),
-            ("comment then close", f"gh issue comment 3 --body-file {good} && gh issue close 3", [("good.md", "comment", True)]),
-            ("gh api comment edit", f"gh api -X PATCH repos/o/r/issues/comments/9 -F body=@{good}", [("good.md", "comment", False)]),
-            ("gh api issue edit", f"gh api --method PATCH repos/o/r/issues/5 -F body=@{good}", [("good.md", "issue", False)]),
-            ("env and timeout prefixes", f"GH_PAGER= env -u X timeout 30 gh pr comment 1 --body-file {good}", [("good.md", "comment", False)]),
+            ("heredoc body file naming gh", f"cat > {t / 'x.md'} <<'EOF'\nRun gh pr comment 1 --body x to post.\nEOF", []),
+            ("clean body file", f"gh issue comment 3 --body-file {g}", [J("good.md", "comment")]),
+            ("relative body file", "gh pr create --body-file good.md", [J("good.md", "pr")]),
+            ("short -F and = forms", f"gh issue create -F {g} && gh pr edit 2 --body-file={g}",
+             [J("good.md", "issue"), J("good.md", "pr")]),
+            ("cd before a relative file", f"cd {tmp} && gh issue comment 3 -R o/r --body-file good.md", [J("good.md", "comment")]),
+            ("comment then close", f"gh issue comment 3 --body-file {g} && gh issue close 3", [J("good.md", "comment", True)]),
+            ("comment by URL then close", f"gh issue comment https://github.com/o/r/issues/3 -F {g} && gh issue close 3",
+             [J("good.md", "comment", True)]),
+            ("comment on another issue than the one closed", f"gh issue comment 4 -F {g} && gh issue close 3",
+             [J("good.md", "comment")]),
+            ("only the closed issue's comment closes", f"gh issue comment 3 -F {g}; gh issue comment 4 -F {g}; gh issue close 3",
+             [J("good.md", "comment", True), J("good.md", "comment")]),
+            ("pr comment and issue close", f"gh pr comment 3 -F {g} && gh issue close 3", [J("good.md", "comment")]),
+            ("gh pr review with a body file", f"gh pr review 3 --approve -F {g}", [J("good.md", "comment", no_status=True)]),
+            ("title and body", f"gh pr create --title 'Add lint' -F {g}", [T("Add lint"), J("good.md", "pr")]),
+            ("title with -t", "gh issue edit 3 -t 'New name'", [T("New name")]),
+            ("gh api title", "gh api -X PATCH repos/o/r/issues/5 -f title='New name'", [T("New name")]),
+            ("gh api comment edit", f"gh api -X PATCH repos/o/r/issues/comments/9 -F body=@{g}", [J("good.md", "comment")]),
+            ("gh api issue edit", f"gh api --method PATCH repos/o/r/issues/5 -F body=@{g}", [J("good.md", "issue")]),
+            ("gh api closing edit", f"gh api -X PATCH repos/o/r/issues/5 -f state=closed -F body=@{g}",
+             [J("good.md", "issue", True)]),
+            ("gh api comment then close", f"gh api repos/o/r/issues/5/comments -F body=@{g} && "
+             "gh api -X PATCH repos/o/r/issues/5 -f state=closed", [J("good.md", "comment", True)]),
+            ("env and timeout prefixes", f"GH_PAGER= env -u X timeout 30 gh pr comment 1 --body-file {g}", [J("good.md", "comment")]),
+            ("caffeinate, time -p and timeout -s", f"caffeinate -i time -p timeout -s KILL 10 gh issue comment 3 -F {g}",
+             [J("good.md", "comment")]),
+            ("elif and until", f"if false; then :; elif gh issue comment 3 -F {g}; then :; fi; "
+             f"until gh pr comment 1 -F {g}; do :; done", [J("good.md", "comment"), J("good.md", "comment")]),
+            ("ksh -c", f"ksh -c 'gh issue comment 3 -F {g}'", [J("good.md", "comment")]),
         )
         for label, command, want in allow:
             code, err = decide(command or "anything", tool="Read" if command is None else "Bash")
@@ -475,26 +555,39 @@ def hook_self_test() -> tuple[list[str], int]:
             ("inline --body", "gh issue comment 3 --body 'in_review: x'", "inline"),
             ("inline -b", "gh pr create -t T -b text", "inline"),
             ("inline --body=", "gh pr edit 2 --body=text", "inline"),
+            ("inline close comment", "gh issue close 3 --comment 'done: x'", "inline"),
+            ("inline pr close comment", "gh pr close 2 -c 'closing'", "inline"),
+            ("inline reopen comment", "gh issue reopen 3 -c 'again'", "inline"),
+            ("inline review body", "gh pr review 3 --approve -b 'looks good'", "inline"),
             ("gh api inline body", "gh api repos/o/r/issues/3/comments -f body='hi'", "inline"),
             ("gh api -F body without @", "gh api repos/o/r/issues/3/comments -F body=hi", "inline"),
             ("body file with findings", f"gh pr comment 4 --body-file {bad}", "stub finding"),
-            ("finding after a clean post", f"gh issue comment 1 -F {good}; gh issue comment 2 -F {bad}", "stub finding"),
+            ("finding after a clean post", f"gh issue comment 1 -F {g}; gh issue comment 2 -F {bad}", "stub finding"),
+            ("title with findings", f"gh issue create -t 'Logs in /Users/alice' -F {g}", "stub finding"),
+            ("title through a variable", f"gh issue create -t \"$T\" -F {g}", "variable"),
             ("body from stdin", "gh issue comment 3 --body-file - < x.md", "stdin"),
             ("missing body file", f"gh issue comment 3 --body-file {t / 'none.md'}", "does not exist"),
             ("body file in a variable", "gh issue comment 3 --body-file \"$F\"", "variable"),
             ("relative file, unknown directory", "cd \"$D\" && gh issue comment 3 --body-file x.md", "absolute path"),
-            ("file written by the same command", f"cat x > {good} && gh issue comment 3 --body-file {good}", "same command"),
-            ("file written through tee", f"echo hi | tee {good} && gh issue comment 3 --body-file {good}", "same command"),
+            ("file written by the same command", f"cat x > {g} && gh issue comment 3 --body-file {g}", "same command"),
+            ("file written through tee", f"echo hi | tee {g} && gh issue comment 3 --body-file {g}", "same command"),
+            ("file written before bash -c", f"cat x > {g} && bash -c 'gh issue comment 3 -F {g}'", "same command"),
+            ("file written before $(...)", f"cat x > {g}; echo $(gh issue comment 3 -F {g})", "same command"),
+            ("file written before eval", f"cp x {g} && eval gh issue comment 3 -F {g}", "same command"),
             ("inside bash -c", "bash -c \"gh pr comment 1 --body hi\"", "inline"),
             ("inside $(...)", "echo $(gh issue comment 1 --body hi)", "inline"),
             ("inside a subshell", "(cd /x && gh issue create --title T --body hi)", "inline"),
-            ("through xargs", f"echo 3 | xargs gh issue comment --body-file {good}", "xargs"),
+            ("through xargs", f"echo 3 | xargs gh issue comment --body-file {g}", "xargs"),
+            ("through find -exec", "find . -name x -exec gh issue comment 3 --body-file {} \\;", "find"),
+            ("gh in a variable", "$GH issue comment 3 --body hi", "could not match"),
+            ("gh behind an unknown wrapper", "watch -n 5 gh pr comment 1 --body hi", "could not match"),
+            ("gh post text in a quoted argument (fails closed)", "echo 'gh pr comment 1 --body x'", "could not match"),
             ("unparsable posting command", "gh issue comment 3 --body-file 'unclosed", "could not parse"),
         )
         for label, command, needle in block:
             code, err = decide(command)
             expect(f"blocks {label}", code == hook.BLOCK and needle in err, f"exit {code}: {err}")
-        code, err = decide("echo 'gh pr comment 1 --body unclosed")
+        code, err = decide("echo 'gh pr view 3 unclosed")
         expect("allows an unparsable command that does not post", code == hook.ALLOW, err)
 
         # The crash fallback blocks a possible post and lets anything else through.
@@ -508,14 +601,14 @@ def hook_self_test() -> tuple[list[str], int]:
         finally:
             hook.analyze = orig
 
-        # End to end: the hook runs `make post-lint` on the real file.
+        # End to end: the hook runs `make post-lint` on the real file and title.
         if shutil.which("make"):
-            real_good = json.dumps({"tool_name": "Bash", "tool_input": {"command": f"gh issue comment 3 --body-file {good}"}})
-            real_bad = json.dumps({"tool_name": "Bash", "tool_input": {"command": f"gh issue comment 3 --body-file {bad}"}})
-            code, err = hook.run_hook(real_good)
-            expect("make post-lint passes a clean file", code == hook.ALLOW, err)
-            code, err = hook.run_hook(real_bad)
-            expect("make post-lint blocks a bad file", code == hook.BLOCK and "[agent-line]" in err, err)
+            for label, command, code_want, needle in (
+                    ("passes a clean file", f"gh issue comment 3 --body-file {g}", hook.ALLOW, ""),
+                    ("blocks a bad file", f"gh issue comment 3 --body-file {bad}", hook.BLOCK, "[agent-line]"),
+                    ("blocks a bad title", "gh issue edit 3 --title 'see /Users/alice/x'", hook.BLOCK, "[local-path]")):
+                code, err = hook.run_hook(json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}))
+                expect(f"make post-lint {label}", code == code_want and needle in err, err)
         else:
             print("SKIP: make is not on PATH, so the hook's make post-lint run was not tested")
 

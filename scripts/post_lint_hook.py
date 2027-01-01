@@ -10,23 +10,36 @@ Command Line" in docs/issue-comments.md.
 
 It acts on these commands and lets every other command through:
 
-- gh issue create|new|comment|edit and gh pr create|new|comment|edit: a body
-  passed inline (--body, -b) is blocked, and a body file (--body-file, -F) is
-  checked with `make post-lint`, KIND=pr for gh pr create/edit, KIND=issue for
-  gh issue create/edit and KIND=comment for comments, adding CLOSES=1 when the
-  same command also runs gh issue close or gh pr close;
-- gh api with a body field to an issues, pulls, comments or reviews endpoint:
-  -F body=@<file> is checked (KIND from the endpoint), and any other body
-  field is blocked as inline.
+- gh issue create|new|edit and gh pr create|new|edit: a body passed inline
+  (--body, -b) is blocked, a body file (--body-file, -F) is checked with
+  `make post-lint` (KIND=issue or KIND=pr), and a title (--title, -t) is
+  checked with KIND=title;
+- gh issue comment and gh pr comment: as above, with KIND=comment;
+- gh pr review: as above, with KIND=comment NO_STATUS=1, since a review is not
+  a progress comment;
+- gh issue|pr close|reopen: a comment passed with --comment or -c is blocked,
+  since these commands take no comment file;
+- gh api with a body or title field to an issues, pulls, comments or reviews
+  endpoint: -F body=@<file> is checked (KIND from the endpoint), any other body
+  field is blocked as inline, and a title field is checked.
+
+CLOSES=1 is added to a post that closes an issue: a gh api edit that sets
+state=closed, or a comment on, or edit of, an issue that the same command
+closes with gh issue close or a gh api state=closed edit.
 
 Commands chained with &&, ||, ;, | or newlines, subshells, $(...) and backtick
-substitutions, bash -c scripts and eval are each checked; heredoc bodies and
-quoted text are not commands. A body the hook cannot check is blocked: a body
-file that does not exist yet or that an earlier part of the same command
-writes (the hook runs before the command), a body read from stdin or named
-through a variable, gh run through xargs, and a command it cannot parse that
-has gh issue, gh pr or gh api in command position. When the hook itself fails,
-it blocks a command that may post and lets any other through.
+substitutions, bash -c scripts and eval are each checked, with the files that
+earlier parts of the outer command write. Heredoc bodies and quoted text are
+not commands. A body the hook cannot check is blocked: a body file that does
+not exist yet or that an earlier part of the same command writes (the hook runs
+before the command), a body read from stdin or named through a variable, a
+title named through a variable, gh run through xargs, find -exec or parallel,
+and a command it cannot parse that has gh issue, gh pr or gh api in command
+position. As a last check, the hook fails closed: when the command, outside
+heredoc bodies, has gh followed by a posting subcommand and a body, comment or
+title flag more often than the parser found such gh commands, as with gh behind
+a wrapper it does not know or inside quoted text, the call is blocked. When the
+hook itself fails, it blocks a command that may post and lets any other through.
 
 Usage (as Claude Code runs it):
     python3 scripts/post_lint_hook.py < hook-input.json
@@ -39,6 +52,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -47,15 +61,26 @@ ALLOW, BLOCK = 0, 2
 LINT_TIMEOUT = 60  # seconds
 MAX_DEPTH = 8      # nested $(...), bash -c and eval levels followed
 
-GH_WORD_RE = re.compile(r"(?<![\w.-])gh(?![\w.-])")
+GH = r"(?<![\w.-])(?i:gh)(?![\w.-])"
+GH_WORD_RE = re.compile(GH)
 # Used only when a command cannot be parsed: gh issue, gh pr or gh api at the
 # start, after an operator or an opening bracket or quote, or behind a prefix
 # word. The words elsewhere, such as inside a commit message, do not count.
 MAYBE_POST_RE = re.compile(
     r"(?:^|&&|\|\||[;|&\n({`]|\$\()"
-    r"(?:\s*(?:[A-Za-z_]\w*=\S*|env|command|exec|time|nohup|sudo|eval|xargs|timeout\s+\S+|!)(?=\s))*"
-    r"\s*(?:(?:ba|z|da)?sh\s+-\w*c\s+)?['\"]?\s*(?:\S*/)?gh\s+(?:issue|pr|api)\b"
+    r"(?:\s*(?:[A-Za-z_]\w*=\S*|env|command|exec|time|nohup|sudo|eval|xargs|caffeinate|timeout\s+\S+|!)(?=\s))*"
+    r"\s*(?:(?:ba|z|da|k|mk)?sh\s+-\w*c\s+)?['\"]?\s*(?:\S*/)?gh\s+(?:issue|pr|api)\b"
 )
+# The fail-closed count: gh (also $GH or a path) followed by a posting subcommand and a body, comment or
+# title flag, or gh api with a body or title field, up to the end of that command.
+RAW_POST_RE = re.compile(
+    r"(?:\$\{?)?" + GH + r"['\"}]?\s+(?:(?:-R|--repo)[\s=]\S+\s+)?"
+    r"(?:(?:issue|pr)\s+(?:(?:-R|--repo)[\s=]\S+\s+)?(?:create|new|comment|edit|close|reopen|review)\b"
+    r"[^\n;&|]*?\s(?:--body-file|--body|--comment|--title|-[bcFt])\b"
+    r"|api\b(?=[^\n;&|]*(?:issues|pulls|comments|reviews))[^\n;&|]*?\s(?:-[fF]|--field|--raw-field)[\s=]+['\"]?"
+    r"(?:body|title)=)"
+)
+HEREDOC_LINE_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)\\?([A-Za-z_][\w.-]*)\2")
 HINT = ("write the body to a file, run `make post-lint FILE=<file> KIND={kind}` on it, and post it in a "
         "separate command with `--body-file <file>` (gh api: `-F body=@<file>`)")
 
@@ -152,12 +177,12 @@ def _match_paren(src: str, k: int) -> int:
     raise ParseError("an unclosed $(...)")
 
 
-def tokenize(src: str, subs: List[str]) -> List[Tuple[str, str]]:
+def tokenize(src: str, subs: List[Tuple[str, int]]) -> List[Tuple[str, str]]:
     """Split a command into ("word", text) and ("op", operator) tokens.
 
     Quotes are removed from words, comments dropped and heredoc bodies skipped.
-    The text of each $(...) or backtick substitution is added to ``subs`` so
-    the caller checks it as a command too.
+    The text of each $(...) or backtick substitution is added to ``subs``, with
+    the index of the token it is part of, so the caller checks it as a command too.
     """
     toks: List[Tuple[str, str]] = []
     word: List[str] = []
@@ -179,10 +204,10 @@ def tokenize(src: str, subs: List[str]) -> List[Tuple[str, str]]:
         if src.startswith("$(", i):
             e = _match_paren(src, i + 1)
             if not src.startswith("$((", i):
-                subs.append(src[i + 2:e])
+                subs.append((src[i + 2:e], len(toks)))
         else:
             e = _close(src, i, "`")
-            subs.append(src[i + 1:e])
+            subs.append((src[i + 1:e], len(toks)))
         word.append(src[i:e + 1])
         return e + 1
 
@@ -253,10 +278,11 @@ def tokenize(src: str, subs: List[str]) -> List[Tuple[str, str]]:
 
 
 class Segment:
-    """One simple command: its words, the files it writes by redirect, and its directory when known."""
+    """One simple command: its words, the files it writes by redirect, its directory when known,
+    and the range of token indexes it spans."""
 
-    def __init__(self, words: List[str], writes: List[str], cwd: Optional[str]) -> None:
-        self.words, self.writes, self.cwd = words, writes, cwd
+    def __init__(self, words: List[str], writes: List[str], cwd: Optional[str], first: int, last: int) -> None:
+        self.words, self.writes, self.cwd, self.first, self.last = words, writes, cwd, first, last
 
 
 def segments(toks: List[Tuple[str, str]], cwd: Optional[str]) -> List[Segment]:
@@ -264,19 +290,21 @@ def segments(toks: List[Tuple[str, str]], cwd: Optional[str]) -> List[Segment]:
     stack: List[Optional[str]] = []
     words: List[str] = []
     writes: List[str] = []
+    first = 0
     i = 0
 
-    def flush() -> None:
+    def flush(last: int) -> None:
         nonlocal words, writes, cwd
         if words or writes:
-            out.append(Segment(words, writes, cwd))
+            out.append(Segment(words, writes, cwd, first, last))
             cwd = _after_cd(words, cwd)
         words, writes = [], []
 
     while i < len(toks):
         kind, value = toks[i]
         if kind == "op" and value in SEPARATORS:
-            flush()
+            flush(i - 1)
+            first = i + 1
             if value == "(":
                 stack.append(cwd)
             elif value == ")" and stack:
@@ -289,7 +317,7 @@ def segments(toks: List[Tuple[str, str]], cwd: Optional[str]) -> List[Segment]:
         else:
             words.append(value)
         i += 1
-    flush()
+    flush(len(toks) - 1)
     return out
 
 
@@ -314,51 +342,83 @@ def _resolve(path: str, cwd: Optional[str]) -> Optional[str]:
     return os.path.normpath(p)
 
 
+def strip_heredoc_bodies(src: str) -> str:
+    """The command without its heredoc bodies, for the fail-closed count."""
+    out: List[str] = []
+    pending: List[Tuple[str, bool]] = []
+    for line in src.split("\n"):
+        if pending:
+            delim, strip_tabs = pending[0]
+            if (line.lstrip("\t") if strip_tabs else line) == delim:
+                pending.pop(0)
+            continue
+        out.append(line)
+        pending = [(m.group(3), m.group(1) == "-") for m in HEREDOC_LINE_RE.finditer(line)]
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- gh commands
 
-PREFIX_WORDS = {"command", "builtin", "exec", "time", "nohup", "!", "{", "}", "then", "do", "else", "if", "while"}
-SHELLS = {"bash", "sh", "zsh", "dash"}
+PREFIX_WORDS = {"command", "builtin", "exec", "nohup", "!", "{", "}", "then", "do", "else", "if", "elif",
+                "while", "until"}
+# Prefix commands whose options are skipped; the options listed take a value.
+PREFIX_COMMANDS = {"env": {"-u", "-C", "-S"}, "sudo": {"-u", "-g", "-C"}, "nice": {"-n"}, "time": {"-f", "-o"},
+                   "caffeinate": {"-t", "-w"}, "timeout": {"-s", "-k"}}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish"}
+EXEC_WRAPPERS = {"xargs", "find", "parallel"}
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# (group, subcommand) -> KIND
+# (group, subcommand) -> (KIND, the post is a progress comment, takes --title)
 GH_TEXT = {
-    ("issue", "create"): "issue", ("issue", "new"): "issue", ("issue", "edit"): "issue",
-    ("issue", "comment"): "comment",
-    ("pr", "create"): "pr", ("pr", "new"): "pr", ("pr", "edit"): "pr",
-    ("pr", "comment"): "comment",
+    ("issue", "create"): ("issue", True, True), ("issue", "new"): ("issue", True, True),
+    ("issue", "edit"): ("issue", True, True),
+    ("issue", "comment"): ("comment", True, False),
+    ("pr", "create"): ("pr", True, True), ("pr", "new"): ("pr", True, True), ("pr", "edit"): ("pr", True, True),
+    ("pr", "comment"): ("comment", True, False),
+    ("pr", "review"): ("comment", False, False),
 }
+GH_CLOSE = {("issue", "close"), ("issue", "reopen"), ("pr", "close"), ("pr", "reopen")}
 API_VALUE_FLAGS = (("--method", "-X"), ("--raw-field", "-f"), ("--field", "-F"), ("--input", None),
                    ("--header", "-H"), ("--jq", "-q"), ("--template", "-t"), ("--cache", None),
                    ("--preview", "-p"), ("--hostname", None))
 TEXT_ENDPOINT_RE = re.compile(r"(?:^|/)(?:issues|pulls|comments|reviews)(?:/|$)")
-ISSUE_ENDPOINT_RE = re.compile(r"(?:^|/)issues(?:/\d+)?$")
+ISSUE_ENDPOINT_RE = re.compile(r"(?:^|/)issues(?:/(\d+))?$")
+ISSUE_THREAD_RE = re.compile(r"(?:^|/)issues/(\d+)(?:/comments)?$")
 PR_ENDPOINT_RE = re.compile(r"(?:^|/)pulls(?:/\d+)?$")
+TARGET_RE = re.compile(r"^#?(\d+)$|/issues/(\d+)(?:[/#?].*)?$")
+
+
+class Job:
+    """One text to lint: a body file (path) or a title (text)."""
+
+    def __init__(self, kind: str, label: str, path: Optional[Path] = None, text: Optional[str] = None,
+                 no_status: bool = False, closes: bool = False, target: Optional[str] = None,
+                 issue_post: bool = False) -> None:
+        self.kind, self.label, self.path, self.text = kind, label, path, text
+        self.no_status, self.closes, self.target, self.issue_post = no_status, closes, target, issue_post
 
 
 class Result:
     def __init__(self) -> None:
         self.problems: List[str] = []
-        self.jobs: List[Tuple[Path, str, str]] = []  # (body file, KIND, label)
-        self.closes = False
+        self.jobs: List[Job] = []
+        self.closed: List[Optional[str]] = []  # issues the command closes; None when the number is unknown
+        self.found = 0  # gh commands with a body, comment or title that the parser found
 
 
 def strip_prefixes(words: List[str]) -> List[str]:
-    """Drop assignments, env, timeout and keywords before the command name."""
+    """Drop assignments, keywords and prefix commands such as env, time or timeout before the command."""
     words = list(words)
     while words:
         w = words[0]
         if ASSIGN_RE.match(w) or w in PREFIX_WORDS:
             words.pop(0)
-        elif w in ("env", "sudo", "nice"):
-            words.pop(0)
-            while words and (words[0].startswith("-") or ASSIGN_RE.match(words[0])):
+        elif w in PREFIX_COMMANDS:
+            takes_value = PREFIX_COMMANDS[words.pop(0)]
+            while words and (words[0].startswith("-") or (w == "env" and ASSIGN_RE.match(words[0]))):
                 flag = words.pop(0)
-                if flag in ("-u", "-n", "-C", "-S") and words:
+                if flag in takes_value and words:
                     words.pop(0)
-        elif w == "timeout":
-            words.pop(0)
-            while words and words[0].startswith("-"):
-                words.pop(0)
-            if words:
+            if w == "timeout" and words:
                 words.pop(0)  # the duration
         else:
             break
@@ -378,9 +438,19 @@ def _flag(words: List[str], i: int, long: str, short: Optional[str]) -> Tuple[bo
     return False, None, i + 1
 
 
-def _body_file(label: str, path: Optional[str], kind: str, seg: Segment, earlier: List[Segment], res: Result) -> None:
+def _writes(seg: Segment) -> List[str]:
+    """Files a segment may write: redirect targets, and the arguments of tee, cp, mv and sed -i."""
+    out = list(seg.writes)
+    words = strip_prefixes(seg.words)
+    if words and os.path.basename(words[0]) in ("tee", "cp", "mv", "install", "ln", "rsync", "dd", "sed", "perl"):
+        if os.path.basename(words[0]) not in ("sed", "perl") or any(w.startswith("-i") for w in words[1:]):
+            out += [w[3:] if w.startswith("of=") else w for w in words[1:]]
+    return out
+
+
+def _body_file(label: str, path: Optional[str], job: Job, seg: Segment, earlier: List[Segment], res: Result) -> None:
     if not path:
-        res.problems.append(f"`{label}` names no body file after its flag")
+        res.problems.append(f"`{label}` names no file after its flag")
     elif path in ("-", "/dev/stdin"):
         res.problems.append(f"`{label}` reads the body from stdin, which the hook cannot check; pass a file path")
     elif "$" in path or "`" in path:
@@ -392,38 +462,80 @@ def _body_file(label: str, path: Optional[str], kind: str, seg: Segment, earlier
                                 "tell; use an absolute path")
         elif any(full == _resolve(w, s.cwd) for s in earlier for w in _writes(s)):
             res.problems.append(f"`{label}` posts `{path}`, which the same command writes first. The hook checks "
-                                "the file before the command runs: " + HINT.format(kind=kind))
+                                "the file before the command runs: " + HINT.format(kind=job.kind))
         elif not os.path.isfile(full):
             res.problems.append(f"`{label}` names the body file `{path}`, which does not exist yet. The hook checks "
-                                "the file before the command runs: " + HINT.format(kind=kind))
+                                "the file before the command runs: " + HINT.format(kind=job.kind))
         else:
-            res.jobs.append((Path(full), kind, label))
+            job.path = Path(full)
+            res.jobs.append(job)
 
 
-def _writes(seg: Segment) -> List[str]:
-    """Files a segment may write: redirect targets, and the arguments of tee, cp, mv and sed -i."""
-    out = list(seg.writes)
-    words = strip_prefixes(seg.words)
-    if words and os.path.basename(words[0]) in ("tee", "cp", "mv", "install", "ln", "rsync", "dd", "sed", "perl"):
-        if os.path.basename(words[0]) not in ("sed", "perl") or any(w.startswith("-i") for w in words[1:]):
-            out += [w[3:] if w.startswith("of=") else w for w in words[1:]]
-    return out
+def _title(label: str, text: Optional[str], res: Result) -> None:
+    if text is None:
+        res.problems.append(f"`{label}` names no title after its flag")
+    elif "$" in text or "`" in text:
+        res.problems.append(f"`{label}` names the title through a variable or substitution, which the hook "
+                            "cannot check; write the title out")
+    else:
+        res.jobs.append(Job("title", label, text=text))
 
 
-def check_gh_text(kind: str, rest: List[str], seg: Segment, earlier: List[Segment], label: str, res: Result) -> None:
+def _target(rest: List[str]) -> Optional[str]:
+    """The issue number a gh issue command acts on: a number, #N, or an issue URL."""
+    for w in rest:
+        m = TARGET_RE.search(w)
+        if m:
+            return m.group(1) or m.group(2)
+    return None
+
+
+def check_gh_text(group: str, sub: str, rest: List[str], seg: Segment, earlier: List[Segment],
+                  label: str, res: Result) -> None:
+    kind, progress, takes_title = GH_TEXT[(group, sub)]
+    target = _target(rest) if group == "issue" else None
+    issue_post = group == "issue" and sub in ("comment", "edit")
+    seen = False
     i = 0
     while i < len(rest) and rest[i] != "--":
         hit, val, nxt = _flag(rest, i, "--body-file", "-F")
         if hit:
-            _body_file(label, val, kind, seg, earlier, res)
+            seen = True
+            _body_file(label, val, Job(kind, label, no_status=not progress, target=target, issue_post=issue_post),
+                       seg, earlier, res)
             i = nxt
             continue
         hit, _, nxt = _flag(rest, i, "--body", "-b")
         if hit:
+            seen = True
             res.problems.append(f"`{label}` passes the body inline; " + HINT.format(kind=kind))
             i = nxt
             continue
+        if takes_title:
+            hit, val, nxt = _flag(rest, i, "--title", "-t")
+            if hit:
+                seen = True
+                _title(label, val, res)
+                i = nxt
+                continue
         i += 1
+    res.found += seen
+
+
+def check_gh_close(group: str, sub: str, rest: List[str], label: str, res: Result) -> None:
+    if (group, sub) == ("issue", "close"):
+        res.closed.append(_target(rest))
+    i = 0
+    while i < len(rest) and rest[i] != "--":
+        hit, _, nxt = _flag(rest, i, "--comment", "-c")
+        if hit:
+            res.found += 1
+            res.problems.append(
+                f"`{label}` passes a comment inline, which the hook cannot check. Post the comment first with "
+                f"`gh {group} comment <N> --body-file <file>`, after `make post-lint FILE=<file> KIND=comment"
+                f"{' CLOSES=1' if sub == 'close' and group == 'issue' else ''}`, then run `gh {group} {sub}` without it")
+            return
+        i = nxt
 
 
 def check_gh_api(rest: List[str], seg: Segment, earlier: List[Segment], label: str, res: Result) -> None:
@@ -453,81 +565,44 @@ def check_gh_api(rest: List[str], seg: Segment, earlier: List[Segment], label: s
     path = endpoint.split("?", 1)[0].strip("/")
     if not TEXT_ENDPOINT_RE.search(path):
         return
-    kind = "issue" if ISSUE_ENDPOINT_RE.search(path) else "pr" if PR_ENDPOINT_RE.search(path) else "comment"
+    issue = ISSUE_ENDPOINT_RE.search(path)
+    kind = "issue" if issue else "pr" if PR_ENDPOINT_RE.search(path) else "comment"
+    thread = ISSUE_THREAD_RE.search(path)
+    target = thread.group(1) if thread else None
+    closes = kind == "issue" and any(kv == "state=closed" for _, kv in fields)
+    if closes:
+        res.closed.append(target)
+    seen = False
     for flag, kv in fields:
         key, _, value = kv.partition("=")
-        if key == "state" and value == "closed" and kind == "issue":
-            res.closes = True
-        if key != "body":
-            continue
-        if flag == "--field" and value.startswith("@"):
-            _body_file(label, value[1:], kind, seg, earlier, res)
-        else:
-            res.problems.append(f"`{label}` passes the body inline; " + HINT.format(kind=kind))
+        if key == "title":
+            seen = True
+            if flag == "--field" and value.startswith("@"):
+                _body_file(label, value[1:], Job("title", label), seg, earlier, res)
+            else:
+                _title(label, value, res)
+        elif key == "body":
+            seen = True
+            if flag == "--field" and value.startswith("@"):
+                _body_file(label, value[1:], Job(kind, label, closes=closes, target=target, issue_post=bool(thread)),
+                           seg, earlier, res)
+            else:
+                res.problems.append(f"`{label}` passes the body inline; " + HINT.format(kind=kind))
+    res.found += seen
     if input_file:
         full = _resolve(input_file, seg.cwd) if input_file not in ("-", "/dev/stdin") else None
         try:
             data = json.loads(Path(full).read_text(encoding="utf-8")) if full else None
         except (OSError, ValueError):
             data = None
-        if not isinstance(data, dict) or "body" in data:
-            res.problems.append(f"`{label}` may send a body in its --input, which the hook cannot check; "
+        if not isinstance(data, dict) or "body" in data or "title" in data:
+            res.problems.append(f"`{label}` may send a body or title in its --input, which the hook cannot check; "
                                 + HINT.format(kind=kind))
 
 
 def _label(words: List[str]) -> str:
     shown = " ".join(w if len(w) <= 40 else w[:37] + "..." for w in words[:4])
     return shown + (" ..." if len(words) > 4 else "")
-
-
-def analyze(command: str, cwd: Optional[str], res: Result, depth: int = 0) -> None:
-    """Add the problems and lint jobs of the gh posts in ``command`` to ``res``."""
-    if not GH_WORD_RE.search(command):
-        return
-    if depth > MAX_DEPTH:
-        if MAYBE_POST_RE.search(command):
-            res.problems.append("the command nests too deeply for the hook to check and may post; run gh on its own")
-        return
-    subs: List[str] = []
-    try:
-        segs = segments(tokenize(command, subs), cwd)
-    except ParseError as e:
-        if MAYBE_POST_RE.search(command):
-            res.problems.append(f"the hook could not parse the command ({e}), and it may post to GitHub; "
-                                "write the gh call and its body file as plain words")
-        return
-    for k, seg in enumerate(segs):
-        words = strip_prefixes(seg.words)
-        if not words:
-            continue
-        cmd = os.path.basename(words[0])
-        if cmd in SHELLS:
-            for j, w in enumerate(words[1:-1], 1):
-                if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", w):
-                    analyze(words[j + 1], seg.cwd, res, depth + 1)
-                    break
-            continue
-        if cmd == "eval":
-            analyze(" ".join(words[1:]), seg.cwd, res, depth + 1)
-            continue
-        if cmd == "xargs":
-            gh_at = next((j for j, w in enumerate(words) if os.path.basename(w) == "gh"), None)
-            if gh_at is not None and _gh_group(words[gh_at:])[:2] in set(GH_TEXT) | {("api", None)}:
-                res.problems.append(f"`{_label(words)}` runs gh through xargs, which adds arguments the hook "
-                                    "cannot see; run gh directly")
-            continue
-        if cmd != "gh":
-            continue
-        group, sub, rest = _gh_group(words)
-        label = _label(words)
-        if (group, sub) in (("issue", "close"), ("pr", "close")):
-            res.closes = True
-        elif (group, sub) in GH_TEXT:
-            check_gh_text(GH_TEXT[(group, sub)], rest, seg, segs[:k], label, res)
-        elif group == "api":
-            check_gh_api(words[words.index("api") + 1:], seg, segs[:k], label, res)
-    for sub_cmd in subs:
-        analyze(sub_cmd, cwd, res, depth + 1)
 
 
 def _gh_group(words: List[str]) -> Tuple[Optional[str], Optional[str], List[str]]:
@@ -547,28 +622,98 @@ def _gh_group(words: List[str]) -> Tuple[Optional[str], Optional[str], List[str]
     return (names[0] if names else None, names[1] if len(names) > 1 else None, words[i:])
 
 
+def analyze(command: str, cwd: Optional[str], res: Result, depth: int = 0,
+            earlier: Optional[List[Segment]] = None) -> None:
+    """Add the problems and lint jobs of the gh posts in ``command`` to ``res``.
+
+    ``earlier`` holds the segments of outer commands that run before this one, so a file they
+    write still counts as written by the same command.
+    """
+    earlier = earlier or []
+    if not GH_WORD_RE.search(command):
+        return
+    if depth > MAX_DEPTH:
+        if MAYBE_POST_RE.search(command):
+            res.problems.append("the command nests too deeply for the hook to check and may post; run gh on its own")
+        return
+    subs: List[Tuple[str, int]] = []
+    try:
+        segs = segments(tokenize(command, subs), cwd)
+    except ParseError as e:
+        if MAYBE_POST_RE.search(command):
+            res.problems.append(f"the hook could not parse the command ({e}), and it may post to GitHub; "
+                                "write the gh call and its body file as plain words")
+        return
+    for k, seg in enumerate(segs):
+        prior = earlier + segs[:k]
+        words = strip_prefixes(seg.words)
+        if not words:
+            continue
+        cmd = os.path.basename(words[0])
+        if cmd in SHELLS:
+            for j, w in enumerate(words[1:-1], 1):
+                if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", w):
+                    analyze(words[j + 1], seg.cwd, res, depth + 1, prior)
+                    break
+            continue
+        if cmd == "eval":
+            analyze(" ".join(words[1:]), seg.cwd, res, depth + 1, prior)
+            continue
+        if cmd in EXEC_WRAPPERS:
+            gh_at = next((j for j, w in enumerate(words) if os.path.basename(w) == "gh"), None)
+            if gh_at is not None and gh_at + 1 < len(words) and words[gh_at + 1] in ("issue", "pr", "api"):
+                res.found += 1
+                res.problems.append(f"`{_label(words)}` runs gh through {cmd}, which adds arguments the hook "
+                                    "cannot see; run gh directly")
+            continue
+        if cmd != "gh":
+            continue
+        group, sub, rest = _gh_group(words)
+        label = _label(words)
+        if (group, sub) in GH_CLOSE:
+            check_gh_close(group, sub, rest, label, res)
+        elif (group, sub) in GH_TEXT:
+            check_gh_text(group, sub, rest, seg, prior, label, res)
+        elif group == "api":
+            check_gh_api(rest, seg, prior, label, res)
+    for text, pos in subs:
+        # A substitution runs inside its segment: the earlier segments, and that segment's own
+        # redirects, count as writing first.
+        k = max([j for j, s in enumerate(segs) if s.first <= pos] or [0])
+        owner = segs[k] if segs else None
+        analyze(text, owner.cwd if owner else cwd, res, depth + 1, earlier + segs[:k + 1])
+
+
 # ---------------------------------------------------------------- linting and entry point
 
-def make_lint(path: Path, kind: str, closes: bool) -> Optional[str]:
-    """None when `make post-lint` passes the body file; otherwise what to tell the agent."""
-    args = ["make", "-s", "--no-print-directory", "-C", str(REPO_ROOT), "post-lint", f"FILE={path}", f"KIND={kind}"]
-    if closes:
-        args.append("CLOSES=1")
-    shown = f"make post-lint FILE={path} KIND={kind}" + (" CLOSES=1" if closes else "")
+def make_lint(job: Job) -> Optional[str]:
+    """None when `make post-lint` passes the job's text; otherwise what to tell the agent."""
+    tmp = None
+    if job.path is None:
+        fd, tmp = tempfile.mkstemp(prefix="post-lint-title-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write((job.text or "") + "\n")
+    path = job.path or Path(tmp or "")
+    args = ["make", "-s", "--no-print-directory", "-C", str(REPO_ROOT), "post-lint", f"FILE={path}", f"KIND={job.kind}"]
+    args += (["CLOSES=1"] if job.closes else []) + (["NO_STATUS=1"] if job.no_status else [])
+    shown = " ".join(["make post-lint"] + args[6:]) if job.path else f"the title of `{job.label}`"
     try:
         r = subprocess.run(args, capture_output=True, text=True, timeout=LINT_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return f"post-lint could not run: `{shown}` did not finish in {LINT_TIMEOUT} seconds"
+        return f"post-lint could not run: {shown} did not finish in {LINT_TIMEOUT} seconds"
     except OSError as e:
         return f"post-lint could not run: {e}"
+    finally:
+        if tmp:
+            os.unlink(tmp)
     if r.returncode == 0:
         return None
     lines = [ln for ln in (r.stdout + r.stderr).splitlines()
              if ln.strip() and not re.match(r"^g?make(\[\d+\])?: \*\*\*", ln)]
-    return f"`{shown}` failed:\n" + ("\n".join(lines) or f"(exit status {r.returncode}, no output)")
+    return f"{shown} failed:\n" + ("\n".join(lines) or f"(exit status {r.returncode}, no output)")
 
 
-def run_hook(raw: str, lint: Optional[Callable[[Path, str, bool], Optional[str]]] = None) -> Tuple[int, str]:
+def run_hook(raw: str, lint: Optional[Callable[[Job], Optional[str]]] = None) -> Tuple[int, str]:
     """Exit status and stderr text for one hook input."""
     lint = lint or make_lint
     try:
@@ -583,9 +728,18 @@ def run_hook(raw: str, lint: Optional[Callable[[Path, str, bool], Optional[str]]
         return ALLOW, ""
     res = Result()
     analyze(command, data.get("cwd") or None, res)
+    if not res.problems and len(RAW_POST_RE.findall(strip_heredoc_bodies(command))) > res.found:
+        res.problems.append(
+            "the command has `gh` with a posting subcommand and a body, comment or title that the hook could not "
+            "match to a gh command it checked, as with gh behind a wrapper the hook does not know, in a variable, "
+            "or inside quoted text. Run gh directly; to write text that mentions such a command, put it in a file "
+            "or a heredoc")
     messages = list(res.problems)
     if not messages:
-        messages = [m for m in (lint(p, kind, res.closes) for p, kind, _ in res.jobs) if m]
+        for job in res.jobs:
+            if job.issue_post and res.closed and (job.target is None or None in res.closed or job.target in res.closed):
+                job.closes = True
+        messages = [m for m in (lint(job) for job in res.jobs) if m]
     if not messages:
         return ALLOW, ""
     head = 'post-lint hook blocked this command ("Posting From the Command Line" in docs/issue-comments.md):\n'
@@ -601,7 +755,7 @@ def decide_safely(raw: str) -> Tuple[int, str]:
             command = json.loads(raw)["tool_input"]["command"]
         except Exception:
             command = raw
-        if isinstance(command, str) and MAYBE_POST_RE.search(command):
+        if isinstance(command, str) and (MAYBE_POST_RE.search(command) or RAW_POST_RE.search(command)):
             return BLOCK, f"post-lint hook failed ({type(e).__name__}: {e}); the command may post, so it was blocked.\n"
         return ALLOW, ""
 
