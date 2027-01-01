@@ -158,7 +158,7 @@ A pull request description is hard to find once the pull request merges, so ever
 
 ## Check Before Publishing
 
-Before publishing documentation changes, or posting a pull request description or an issue or pull request comment, check:
+Before publishing documentation changes, or posting a pull request description or an issue or pull request comment that reports work or findings, check:
 
 - The main point is easy to find.
 - Paths are relative to the repository root.
@@ -167,4 +167,4 @@ Before publishing documentation changes, or posting a pull request description o
 - The text does not assume private local paths or hidden context.
 - The text and commit message follow "References Involving a Private Repository".
 - The relevant validation step has been run or the reason for skipping it is recorded.
-- A pull request description, or a comment that reports work or findings, has had the process check that "Departures From a Written Rule" in `docs/manager-agent.md` describes.
+- A pull request description or an issue or pull request comment has had the process check where "Departures From a Written Rule" in `docs/manager-agent.md` says it applies.
