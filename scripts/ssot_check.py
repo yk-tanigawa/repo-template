@@ -19,7 +19,8 @@ Checks (the name in brackets is the one used in the report and in fail_on):
   [fuzzy]     near-duplicate paragraphs in two scanned files (term frequency-
               inverse document frequency (TF-IDF) cosine similarity)
   [restated]  a sentence or bullet of a pointer file that is nearly the same
-              as a sentence of a canonical doc
+              as a sentence of a canonical doc; both need rule_min_words
+              distinct words
   [rule]      a rule-like bullet or sentence of a pointer file, with no
               pointer of its own, whose informative words are mostly covered
               by one canonical sentence: the rule is restated (or has
@@ -715,13 +716,19 @@ class Checker:
 
     def restatement(self, text, skip=()):
         """Match text against the canonical sentences; return (check, detail) or
-        None. A check in skip is not reported, so the other one can be."""
+        None. A check in skip is not reported, so the other one can be.
+
+        Both sentences need rule_min_words distinct words: a short canonical
+        sentence, such as a bullet that is only a file name, would otherwise
+        match any sentence that names the file, with a score that moves as
+        unrelated docs change the word weights."""
+        min_words = self.th["rule_min_words"]
         best_cos, best_rule = None, None
         for s in split_sentences(text) or [text]:
-            if len(stems(s)) < self.th["rule_min_words"]:
+            if len(set(stems(s))) < min_words:
                 continue
             for cov, cos, shared, i in self.candidates(s):
-                if best_cos is None or cos > best_cos[0]:
+                if len(self.sentences[i][3]) >= min_words and (best_cos is None or cos > best_cos[0]):
                     best_cos = (cos, i, s)
                 if (is_rule_like(s) and cov >= self.th["rule_coverage"]
                         and cos >= self.th["rule_min_cosine"]
@@ -1356,6 +1363,28 @@ def run_edge_tests(tmp, expect):
     strict = Checker(ext, load_config(None), None).run()
     expect(any(c == "link" and "ext/SKILL.md:3" in w for c, w, _m in strict),
            "without links.external_paths, a broken pointer into a clone is link")
+
+    # restated: a canonical bullet that is only a file name. "Read" and
+    # "notes" are in many canonical sentences and weigh little, so before
+    # the minimum of distinct words on both sides these pairs scored over 95%.
+    names = os.path.join(tmp, "names")
+    write_tree(names, {
+        "README.md": "# Readme\n",
+        "docs/review.md": "# Review\n\n- `README.md`\n\nRead the notes first. Read the notes daily. Read each reply in full. "
+                          "Read the notes before the meeting. Read the release notes in the wiki before each deploy.\n",
+        "AGENTS.md": "# Agents\n\nRead [README.md](README.md).\n\nRead the notes in [README.md](README.md).\n\n"
+                     "Read the release notes in the wiki before every deploy.\n",
+    })
+    names_findings = Checker(names, load_config(None), None).run()
+
+    def names_restated(where):
+        return any(c == "restated" and where in w for c, w, _m in names_findings)
+
+    expect(not names_restated("AGENTS.md:3"),
+           "negative control: a sentence with five words but three distinct ones is too short for restated")
+    expect(not names_restated("AGENTS.md:5"),
+           "negative control: a canonical bullet that is only a file name is not restated by a sentence that names the file")
+    expect(names_restated("AGENTS.md:7"), "a pointer sentence nearly the same as a canonical sentence is still restated")
 
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
