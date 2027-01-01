@@ -20,12 +20,13 @@ Checks (the name in brackets is the one used in the report and in fail_on):
               inverse document frequency (TF-IDF) cosine similarity)
   [restated]  a sentence or bullet of a pointer file that is nearly the same
               as a sentence of a canonical doc; both need rule_min_words
-              distinct words outside code spans, link targets and file paths
+              distinct stems, and at least one outside code spans, Markdown
+              link targets and tokens with a dotted extension (README.md)
   [rule]      a rule-like bullet or sentence of a pointer file, with no
               pointer of its own, whose informative words are mostly covered
               by one canonical sentence: the rule is restated (or has
               drifted) instead of pointed to; that canonical sentence needs
-              rule_min_words such words too
+              the same minimum as for [restated]
   [decision]  a bullet or paragraph of a pointer file, with no pointer of
               its own, that says who decides, asks or approves (the words in
               decision_pattern): such rules drift most and belong in one
@@ -391,12 +392,14 @@ def stems(text):
     return [stem(w) for w in re.findall(r"[a-z0-9]+", text) if len(w) > 1 and w not in STOPWORDS]
 
 
-# Code spans, Markdown link targets, and file names or paths with an extension.
+# Code spans, Markdown link targets, and tokens with a dotted extension,
+# such as README.md or tools/release-notes.md (and also e.g or Node.js).
 CODE_OR_PATH_RE = re.compile(r"`[^`\n]*`|\]\([^)\s]*\)|[\w./-]+\.[A-Za-z][\w-]*")
 
 
 def prose_stems(text):
-    """Distinct stems of text outside code spans, link targets and file paths."""
+    """Distinct stems of text outside code spans, Markdown link targets and
+    tokens with a dotted extension."""
     return set(stems(CODE_OR_PATH_RE.sub(" ", text)))
 
 
@@ -699,7 +702,13 @@ class Checker:
             for w in st:
                 self.postings[w].append(i)
         self.sent_norm = [math.sqrt(sum(self.sent_idf[w] ** 2 for w in st)) for *_rest, st in self.sentences]
-        self.sent_prose = [len(prose_stems(text)) for _rel, _line, text, _st in self.sentences]
+        self.sent_long = [self.long_enough(text, st) for _rel, _line, text, st in self.sentences]
+
+    def long_enough(self, text, stem_set):
+        """Whether a sentence can be matched: rule_min_words distinct stems,
+        code words included, and at least one outside code spans, link
+        targets and tokens with a dotted extension."""
+        return len(stem_set) >= self.th["rule_min_words"] and bool(prose_stems(text))
 
     def candidates(self, unit):
         """Canonical sentences sharing words with the stem set unit: list of
@@ -732,22 +741,21 @@ class Checker:
         """Match text against the canonical sentences; return (check, detail) or
         None. A check in skip is not reported, so the other one can be.
 
-        The canonical sentence needs rule_min_words distinct words outside code
-        spans and file paths, for both checks, and so does text for restated: a
-        bullet that is only a file name or a command would otherwise match any
-        sentence that names it, with a score that moves as unrelated docs
-        change the word weights."""
-        min_words = self.th["rule_min_words"]
+        The canonical sentence must be long_enough() for both checks, and so
+        must text for restated: a bullet that is only a file name or a command
+        would otherwise match any sentence that names it, with a score that
+        moves as unrelated docs change the word weights."""
         best_cos, best_rule = None, None
         for s in split_sentences(text) or [text]:
             unit = stems(s)
-            if len(unit) < min_words:
+            if len(unit) < self.th["rule_min_words"]:
                 continue
-            prose = len(prose_stems(s)) >= min_words
-            for cov, cos, shared, i in self.candidates(set(unit)):
-                if self.sent_prose[i] < min_words:
+            unit = set(unit)
+            restatable = self.long_enough(s, unit)
+            for cov, cos, shared, i in self.candidates(unit):
+                if not self.sent_long[i]:
                     continue
-                if prose and (best_cos is None or cos > best_cos[0]):
+                if restatable and (best_cos is None or cos > best_cos[0]):
                     best_cos = (cos, i, s)
                 if (is_rule_like(s) and cov >= self.th["rule_coverage"]
                         and cos >= self.th["rule_min_cosine"]
@@ -1408,8 +1416,9 @@ def run_edge_tests(tmp, expect):
 
     # restated and rule: canonical bullets that are only a file name, a path
     # or a code span. "Read", "notes", "Run" and "now" are in many canonical
-    # sentences and weigh little, so before the minimum of words outside code
-    # and paths each pair below scored over 90% as restated or as a rule.
+    # sentences and weigh little, so before the canonical sentence needed a
+    # word outside code and paths each pair below scored over 90% as
+    # restated or as a rule.
     names = os.path.join(tmp, "names")
     write_tree(names, {
         "README.md": "# Readme\n",
@@ -1435,6 +1444,27 @@ def run_edge_tests(tmp, expect):
     expect(not names_hit("restated", "AGENTS.md:9") and not names_hit("rule", "AGENTS.md:9"),
            "negative control: a canonical bullet that is only a code span is neither restated nor a rule")
     expect(names_hit("restated", "AGENTS.md:11"), "a pointer sentence nearly the same as a canonical sentence is still restated")
+
+    # Short canonical rules that name a file are still found when copied,
+    # and a pointer sentence that is only a path does not count as a copy.
+    # "Copy" is in many canonical sentences, so it weighs little.
+    short = os.path.join(tmp, "short")
+    write_tree(short, {
+        "docs/local.md": "# Local\n\n- Keep credentials out of `.env.local`.\n- Track `.env.local.example` as documentation.\n\n"
+                         "Copy the log daily. Copy each reply in full. Copy the plan first. "
+                         "Copy the release notes to `tools/release-notes.md`.\n",
+        ".claude/skills/short/SKILL.md": "# Short\n\n- Keep credentials out of `.env.local`.\n"
+                                         "- Track `.env.local.example` as documentation.\n- `tools/release-notes.md`\n",
+    })
+    short_findings = Checker(short, load_config(None), None).run()
+
+    def short_restated(where):
+        return any(c == "restated" and where in w for c, w, _m in short_findings)
+
+    expect(short_restated("short/SKILL.md:3") and short_restated("short/SKILL.md:4"),
+           "a copy of a short canonical rule that names a file in a code span is still restated")
+    expect(not short_restated("short/SKILL.md:5"),
+           "negative control: a pointer bullet that is only a path is not restated by a sentence that names it")
 
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
