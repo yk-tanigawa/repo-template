@@ -1,72 +1,117 @@
 SHELL := /bin/bash
 
-# shq quotes $1 as one shell word: it wraps the value in single quotes, writes
-# each ' as '\'' and each newline as $'\n'. Pass every setting that a recipe
-# uses through it, such as root=$(call shq,$(EXTERNAL_DATA_ROOT)), and then use
-# "$$root" in the shell.
+# shq quotes $1 as one bash word: it wraps the value in single quotes, writes
+# each ' as '\'' and each newline as $'\n'. bash reads $'\n' and a POSIX sh
+# such as dash does not, so shq assumes that SHELL is bash. Pass every setting
+# that a recipe uses through it, such as root=$(call shq,$(EXTERNAL_DATA_ROOT)),
+# and then use "$$root" in the shell.
 define SHQ_NEWLINE
 
 
 endef
 shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 
-# .env.local guard. git ignores .env.local, so nobody reviews it, yet make reads
-# it as make code and exports its variables to every recipe. Before including
-# it, scripts/env_local.sh checks that it holds only blank lines,
-# comments, and NAME=value settings with values in the allowed character set.
-# Anything else stops every target, dry runs included. A setting whose name
-# .env.local.example does not list, such as one a newer branch added, is left
-# out with a warning: the script writes a copy of .env.local with those lines
-# blanked, and make includes the copy and deletes it. See "The .env.local
-# Format" in docs/local-development.md.
-# Only stdout is the verdict: a warning bash prints to stderr shows on the
-# terminal and does not decide it. BASH_ENV and SHELLOPTS are dropped so the
-# caller's shell setup cannot change the check or trace values in it.
-# make runs from the repository root and reads .env.local from the current
-# directory. The script and .env.local.example come from the Makefile's
-# directory. When that path has a space, as with make -f '/a b/Makefile',
-# MAKEFILE_LIST is several words. It may also start with makefiles read
-# earlier, from MAKEFILES or a wrapper that includes this one. So the path is
-# the longest tail of MAKEFILE_LIST, as written with its spaces, that starts
-# after a space and names a file.
-override ENV_LOCAL_GUARD_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
-ifneq (1,$(words $(MAKEFILE_LIST)))
-override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(MAKEFILE_LIST)); while [ ! -f "$$f" ] && [[ $$f == *" "* ]]; do f="$${f#* }"; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"),$(ENV_LOCAL_GUARD_DIR))
-endif
-override ENV_LOCAL_GUARD_HASH := \#
+# .env.local loader. git ignores .env.local, so nobody reviews it, and make
+# never parses it as make code. scripts/env_local.sh --make checks the file and
+# prints OK and one NAME=value word for each setting whose name
+# .env.local.example lists, with % written %25 and a space %20, or the refused
+# lines. make decodes the words, assigns each value to its name, and exports
+# exactly those names to recipes. A refused line stops every target, dry runs
+# included. See "The .env.local Format" in docs/local-development.md and the
+# design in docs/env-local-loader.md.
+# Keep this block before any include and before the Makefile assigns its own
+# variables. It finds the directory of this Makefile, where the script and
+# .env.local.example are, from the last word of MAKEFILE_LIST, which an include
+# changes; and it refuses a setting whose name is already defined, such as one
+# with a default below.
 ifneq (,$(wildcard .env.local))
-override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),1) /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
-ifeq (,$(ENV_LOCAL_GUARD_OUT))
-$(error .env.local was not checked: scripts/env_local.sh is missing or broken, as it printed nothing)
+# Internal names hold a dot, which no setting name can hold.
+# env_local.q quotes for /bin/sh, which runs the two $(shell ...) calls below.
+env_local.q = '$(subst ','\'',$1)'
+env_local.hash := \#
+define env_local.nl
+
+
+endef
+ifneq (,$(findstring $(env_local.nl),$(MAKEFILE_LIST)))
+$(error .env.local was not read: a makefile path holds a newline)
 endif
-ifeq (OK,$(ENV_LOCAL_GUARD_OUT))
-# Not atomic with the check, on purpose: who can edit .env.local can edit this.
-include .env.local
+# The directory of this Makefile: the last word of MAKEFILE_LIST, or, when the
+# list has several words (a path with a space, MAKEFILES, a wrapper makefile),
+# its longest tail that names a file. POSIX sh, run inside the switch below.
+# ${f#* } is written with env_local.hash, because 3.81 reads a # in this line
+# as the start of a comment.
+env_local.dir0 := $(dir $(lastword $(MAKEFILE_LIST)))
+env_local.find = f=$(call env_local.q,$(MAKEFILE_LIST)); while [ ! -f "$$f" ]; do case $$f in *" "*) f="$${f$(env_local.hash)* }" ;; *) break ;; esac; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"
+env_local.dir = $(if $(filter 1,$(words $(MAKEFILE_LIST))),$(env_local.dir0),$(or $(shell $(env_local.find)),$(env_local.dir0)))
+# Only stdout is the verdict. BASH_ENV, SHELLOPTS and BASHOPTS are dropped so
+# the caller's shell setup cannot change the loader or trace values in it.
+# ENV_LOCAL_QUIET=1 in a recursive make prints the unlisted-name warning once.
+env_local.cmd = env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),1) /bin/bash $(call env_local.q,$(env_local.d)scripts/env_local.sh) --make .env.local $(call env_local.q,$(env_local.d).env.local.example)
+# Run both $(shell ...) calls under /bin/sh, which reads no BASH_ENV, then
+# restore SHELL and .SHELLFLAGS. override when either came from the command
+# line or an override directive, where a plain assignment is ignored.
+env_local.shell := $(SHELL)
+env_local.flags := $(.SHELLFLAGS)
+ifneq (,$(filter command override,$(origin SHELL) $(origin .SHELLFLAGS)))
+override SHELL := /bin/sh
+override .SHELLFLAGS := -c
+env_local.d := $(env_local.dir)
+env_local.out := $(shell $(env_local.cmd))
+override SHELL := $(env_local.shell)
+override .SHELLFLAGS := $(env_local.flags)
 else
-ifeq (UNLISTED,$(firstword $(ENV_LOCAL_GUARD_OUT)))
-# The copy is included and deleted only when it is what the script writes: a
-# regular file of yours, not a symlink, that mktemp named env_local.XXXXXX in
-# $TMPDIR or /tmp. Anything else, as from a broken or edited script, stops make
-# before it includes or deletes the named file.
-override ENV_LOCAL_GUARD_COPY := $(shell f=$(call shq,$(word 2,$(ENV_LOCAL_GUARD_OUT))); d="$${f%/*}"; [[ $$f =~ ^/[A-Za-z0-9_./-]+/env_local\.[A-Za-z0-9]{6}$$ ]] && { [ "$$d" = "$${TMPDIR:-/tmp}" ] || [ "$$d" = /tmp ]; } && [ -f "$$f" ] && [ ! -L "$$f" ] && [ -O "$$f" ] && printf '%s' "$$f")
-ifeq (,$(ENV_LOCAL_GUARD_COPY))
-$(error .env.local was not checked: the check script did not name a copy it writes: $(ENV_LOCAL_GUARD_OUT))
+SHELL := /bin/sh
+.SHELLFLAGS := -c
+env_local.d := $(env_local.dir)
+env_local.out := $(shell $(env_local.cmd))
+SHELL := $(env_local.shell)
+.SHELLFLAGS := $(env_local.flags)
 endif
-$(warning warning: .env.local.example does not list the names on these .env.local lines, so make leaves them out: $(wordlist 3,$(words $(ENV_LOCAL_GUARD_OUT)),$(ENV_LOCAL_GUARD_OUT)). They may belong to a newer branch; see "The .env.local Format" in docs/local-development.md)
-# -include: the copy is deleted next, and make would otherwise stop when it
-# looks for a rule to remake an included file that no longer exists.
--include $(ENV_LOCAL_GUARD_COPY)
-override ENV_LOCAL_GUARD_RM := $(shell rm -f -- $(call shq,$(ENV_LOCAL_GUARD_COPY)))
-else
-ifeq (line,$(firstword $(ENV_LOCAL_GUARD_OUT)))
-$(error .env.local is not plain settings: $(ENV_LOCAL_GUARD_OUT). It may hold only blank lines, $(ENV_LOCAL_GUARD_HASH) comments, and NAME=value lines with a plain = and an allowed value; see "The .env.local Format" in docs/local-development.md)
+ifeq (,$(env_local.out))
+$(error .env.local was not read: scripts/env_local.sh is missing or broken, as it printed nothing)
 endif
-$(error .env.local was not checked: $(ENV_LOCAL_GUARD_OUT))
+ifneq (OK,$(firstword $(env_local.out)))
+ifeq (line,$(firstword $(env_local.out)))
+$(error .env.local is not plain settings: $(env_local.out). It may hold only blank lines, $(env_local.hash) comments, and NAME=value lines with a plain = and an allowed value; see "The .env.local Format" in docs/local-development.md)
+endif
+$(error .env.local was not read: $(env_local.out))
+endif
+env_local.pairs := $(wordlist 2,$(words $(env_local.out)),$(env_local.out))
+env_local.names := $(foreach env_local.p,$(env_local.pairs),$(firstword $(subst =, ,$(env_local.p))))
+# Before any assignment, refuse a word that is not NAME=value, and a name that
+# holds a character other than letters, digits and _, is a directive word or a
+# name make reserves, or is already defined (origin other than undefined,
+# environment or command line), such as shq or a default such as CC.
+ifneq ($(words $(env_local.pairs)),$(words $(foreach env_local.p,$(env_local.pairs),$(filter $(firstword $(subst =, ,$(env_local.p)))=%,$(env_local.p)))))
+$(error .env.local was not read: the loader printed a word that is not NAME=value)
+endif
+env_local.idchars := A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 _
+env_local.strip = $(if $2,$(call env_local.strip,$(subst $(firstword $2),,$1),$(wordlist 2,$(words $2),$2)),$1)
+env_local.words := include sinclude override export unexport define endef undefine ifdef ifndef ifeq ifneq else endif vpath private load
+env_local.bad := $(strip \
+  $(foreach env_local.n,$(env_local.names),$(if $(call env_local.strip,$(env_local.n),$(env_local.idchars)),$(env_local.n))) \
+  $(filter $(env_local.words) SHELL MAKE% MFLAGS GNUMAKEFLAGS VPATH GPATH CURDIR SUFFIXES,$(env_local.names)) \
+  $(foreach env_local.n,$(env_local.names),$(if $(filter undefined environment command,$(origin $(env_local.n))),,$(env_local.n))))
+ifneq (,$(env_local.bad))
+$(error .env.local was not read: the loader named something that is not a setting: $(sort $(env_local.bad)))
+endif
+ifneq ($(words $(env_local.names)),$(words $(sort $(env_local.names))))
+$(error .env.local was not read: the loader named a setting twice)
+endif
+env_local.value = $(subst %25,%,$(subst %20, ,$(patsubst $1=%,%,$(filter $1=%,$(env_local.pairs)))))
+# Decode every value first, then assign each name from its decoded copy. The
+# text that $(eval ...) parses holds a checked name and never a value, and make
+# uses a function's result as text without expanding it again.
+$(foreach env_local.n,$(env_local.names),$(eval env_local.v.$(env_local.n) := $$(call env_local.value,$(env_local.n))))
+$(foreach env_local.n,$(env_local.names),$(eval $(env_local.n) := $$(env_local.v.$(env_local.n))))
+# Export only the names .env.local sets. export of an undefined name would put
+# it in the environment as an empty string, and this line must never become a
+# bare export, which exports every make variable.
+ifneq (,$(env_local.names))
+export $(env_local.names)
 endif
 endif
-export
-endif
-unexport SHQ_NEWLINE shq ENV_LOCAL_GUARD_DIR ENV_LOCAL_GUARD_HASH ENV_LOCAL_GUARD_OUT ENV_LOCAL_GUARD_COPY ENV_LOCAL_GUARD_RM
 
 EXTERNAL_DATA_ROOT ?= $(PROJECT_EXTERNAL_DATA_ROOT)
 PROJECT_RELATED_REPOS ?=
@@ -117,7 +162,7 @@ help:
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
 	@echo "  make check-pytest - Self-test scripts/run_pytest.sh"
-	@echo "  make check-env-local - Self-test scripts/env_local.sh, the .env.local guard"
+	@echo "  make check-env-local - Self-test scripts/env_local.sh, the .env.local loader"
 	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
 	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
 	@echo "  make merge-check PR=<n> - Before merging: the latest review record is at the head with verdict"
@@ -254,7 +299,6 @@ check-lint:
 # gmake check-env-local tests gmake. A := copy, because a recipe line that
 # names $(MAKE) runs even under make -n.
 MAKE_SELF := $(MAKE)
-unexport MAKE_SELF
 check-env-local:
 	@ENV_LOCAL_MAKE=$(call shq,$(MAKE_SELF)) bash scripts/env_local.sh --self-test
 
@@ -286,7 +330,6 @@ IMAGES ?=
 # with shq.
 IMAGES_ROOT_TOKEN = @@PROJECT_EXTERNAL_DATA_ROOT@@
 IMAGES_WORDS = $(if $(PROJECT_EXTERNAL_DATA_ROOT),$(subst $(PROJECT_EXTERNAL_DATA_ROOT),$(IMAGES_ROOT_TOKEN),$(IMAGES)),$(IMAGES))
-unexport IMAGES_ROOT_TOKEN IMAGES_WORDS
 
 post-image-assets:
 ifeq (,$(and $(strip $(IMAGE_REF)),$(strip $(IMAGES))))
