@@ -69,15 +69,19 @@
 # .env.local), every symlink matches the same path in the main checkout (such
 # as _data) or is a tracked symlink, and a top-level .git file only points to a
 # git dir. git holds a content when it is a blob in the history of a ref or of
-# a worktree's HEAD that the run does not delete; the branches and worktrees
-# the run deletes do not count, nor does a blob only `git add` wrote, the
-# index of any worktree, an older stash, or a reflog.
+# a worktree's HEAD that the run does not delete or list for deletion; the
+# branches, remote branches and worktrees the run deletes or lists do not
+# count (a KEEP line names them as what holds such a file), nor does a blob
+# only `git add` wrote, the index of any worktree, an older stash, or a
+# reflog. Files are hashed as they are on disk, without .gitattributes
+# filters.
 # Any other entry, or a failed or short hash-object, cat-file or rev-list run,
 # keeps the directory. The in-use checks above apply, with "changed
 # recently" meaning any file in it. --execute checks registration and content
 # again right before it deletes each leftover. When `git worktree remove` fails after
 # git has unregistered the worktree, the same check runs on what is left and,
-# if it passes, rm -rf finishes the job.
+# if it passes, rm -rf finishes the job; if not, what is left and the
+# worktree's branch are kept.
 #
 # Before --execute deletes anything, every branch name and tip SHA is written to
 # <git dir>/cleanup-backups/, so `git branch <name> <sha>` restores a branch.
@@ -659,23 +663,42 @@ in_use_reason() {
 # worktree, or a directory under <main worktree>/.claude/worktrees/ that git
 # does not list.
 
-# Print the physical path of every registered worktree, one per line.
-registered_paths() {
-    local list line
-    list="$(git worktree list --porcelain)" || return 1
+# Parse the output of `git worktree list --porcelain` in $1 into the arrays
+# wt_paths, wt_heads (empty when there is no HEAD line, as for a bare main
+# repository), wt_branches (the name under refs/heads/, empty when detached)
+# and wt_locked (1 or 0), one element per worktree, in git's order.
+wt_paths=() wt_heads=() wt_branches=() wt_locked=()
+wt_parse() {
+    local line n=-1
+    wt_paths=() wt_heads=() wt_branches=() wt_locked=()
     while IFS= read -r line; do
         case "$line" in
-            "worktree "*) phys_path "${line#worktree }" ;;
+            "worktree "*) n=$((n + 1)); wt_paths[n]="${line#worktree }" wt_heads[n]="" wt_branches[n]="" wt_locked[n]=0 ;;
+            "HEAD "*) if [ "$n" -ge 0 ]; then wt_heads[n]="${line#HEAD }"; fi ;;
+            "branch "*) if [ "$n" -ge 0 ]; then wt_branches[n]="${line#branch refs/heads/}"; fi ;;
+            locked*) if [ "$n" -ge 0 ]; then wt_locked[n]=1; fi ;;
         esac
-    done <<<"$list"
+    done <<<"$1"
+}
+
+# Print the physical path of every registered worktree, one per line.
+registered_paths() {
+    local list i=0
+    list="$(git worktree list --porcelain)" || return 1
+    wt_parse "$list"
+    while [ "$i" -lt "${#wt_paths[@]}" ]; do
+        phys_path "${wt_paths[i]}"
+        i=$((i + 1))
+    done
 }
 
 # Check whether deleting directory $1 would lose anything. Return 0 when
 # nothing would be lost: every entry outside __pycache__/ directories is
-#   - a regular file whose content is a blob git holds: one in this
-#     repository's object store (git hash-object, then git cat-file
-#     --batch-check, one process each) that is in the history of a ref or of
-#     a worktree's HEAD that the run does not delete (see held_refs), or
+#   - a regular file whose bytes are a blob git holds: one in this
+#     repository's object store (git hash-object --no-filters, then git
+#     cat-file --batch-check, one process each) that is in the history of a
+#     ref or of a worktree's HEAD that the run does not delete or list for
+#     deletion (see held_skip), or
 #   - a regular file or symlink identical to the one at the same relative path
 #     in the main worktree ($main_wt), such as the .env.local and _data link
 #     that make worktree-setup puts in a worktree, or
@@ -711,40 +734,83 @@ leftover_check() {
 
 # ---- blobs git holds ----
 # A blob is held when it is in the history of a ref or of a worktree's HEAD
-# that this run does not delete: a tree of a commit reachable from a ref that
-# `git for-each-ref` lists (tags and refs/stash, the latest stash, included)
-# or from the HEAD of a worktree that `git worktree list` lists refers to it.
-# The branches the run deletes (held_skip_br) and the HEADs of the worktrees
-# it deletes (held_skip_wt) do not count, as the leftover checks run before
-# the branches are deleted. Indexes, older stashes and other reflog entries do
-# not count, as they are short-lived.
+# that this run does not delete or list for deletion: a tree of a commit
+# reachable from a ref that `git for-each-ref` lists (tags and refs/stash,
+# the latest stash, included) or from the HEAD of a worktree that
+# `git worktree list` lists refers to it. held_skip names the refs and
+# worktrees that do not count: the branches the run deletes, the remote
+# branches it lists for `git push --delete`, and the worktrees it deletes,
+# as the leftover checks run before the branches are deleted. Indexes, older
+# stashes and other reflog entries do not count, as they are short-lived.
 #
-# Listing those objects walks the history, so the lists are made once and
-# kept for the run in the directory held_dir (the job cache): held.tips, the
-# trees and blobs in the trees at the tips (--no-walk), and held.all, those
-# of the whole history, made only when a blob is not in held.tips. Both are
-# made from held.refs, the tips as held_refs printed them, not from the refs
-# as they are when rev-list runs, so a ref added after held_refs ran is not
-# in them. They are made again when held_refs prints something else, as when
-# --execute deletes a worktree or another process moves a branch between its
-# checks: held_fp holds what it printed when they were made.
-held_fp="" held_skip_br="" held_skip_wt=""
+# held_read reads the refs and the worktree list once per phase: at the
+# first check of the listing, again at the first check after --execute
+# starts, and again after each worktree --execute removes (snap_ok=0 marks
+# them to be read again). Listing the objects walks the history, so the
+# lists are kept for the run in the job cache: held.tips, the trees and
+# blobs in the trees at the tips (--no-walk), and held.all, those of the
+# whole history, made only when a blob is not in held.tips. Both are made
+# from held.refs, the object names of the holders read, not from the refs as
+# they are when rev-list runs, so a ref added after the read is not in them.
+# They are made again when the holders read or the skip list differ from
+# those they were made from (held_fp), as when --execute removes a worktree
+# or keeps one it had planned to delete.
+held_fp="" snap_ok=0 snap_refs="" snap_wts=""
+# The plan, set by the listing: the branches to delete (plan_br), the remote
+# branches listed for deletion (plan_remote), the worktrees to delete
+# (plan_wt), and the branches and worktrees --execute has kept since
+# (late_kept, late_kept_wt); one per line.
+plan_br="" plan_remote="" plan_wt="" late_kept="" late_kept_wt=""
 
-# Print "<object> <ref>" for each ref and "<commit> HEAD <path>" for each
-# worktree's HEAD that holds blobs, leaving out the branches in held_skip_br
-# and the worktrees in held_skip_wt (one per line).
-held_refs() {
-    local refs wts
-    refs="$(git for-each-ref --format='%(objectname) %(refname)')" || return 1
-    wts="$(git worktree list --porcelain)" || return 1
-    printf '%s\n' "$refs" | SKIP="$held_skip_br" LC_ALL=C awk '
-        BEGIN { n = split(ENVIRON["SKIP"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") skip["refs/heads/" a[i]] = 1 }
-        { i = index($0, " "); if (i && !(substr($0, i + 1) in skip)) print }'
-    # A HEAD of all zeros is a branch with no commit yet.
-    printf '%s\n' "$wts" | SKIP="$held_skip_wt" LC_ALL=C awk '
+# Print the names that do not hold blobs, one per line, worked out from the
+# plan: "refs/heads/<branch>", "refs/remotes/<remote>/<branch>" and
+# "worktree <path>".
+held_skip() {
+    local b p
+    while IFS= read -r b; do
+        if [ -n "$b" ] && ! contains_line "$late_kept" "$b"; then echo "refs/heads/$b"; fi
+    done <<<"$plan_br"
+    while IFS= read -r b; do
+        if [ -n "$b" ]; then echo "refs/remotes/$remote/$b"; fi
+    done <<<"$plan_remote"
+    while IFS= read -r p; do
+        if [ -n "$p" ] && ! contains_line "$late_kept_wt" "$p"; then echo "worktree $p"; fi
+    done <<<"$plan_wt"
+}
+
+# skip_filter <keep|drop> <names>: print the "<object> <name>" lines of
+# standard input whose name is not (keep) or is (drop) one of the names, one
+# per line.
+skip_filter() {
+    MODE="$1" SKIP="$2" LC_ALL=C awk '
         BEGIN { n = split(ENVIRON["SKIP"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") skip[a[i]] = 1 }
-        /^worktree / { p = substr($0, 10); next }
-        /^HEAD / { h = substr($0, 6); if (!(p in skip) && h !~ /^0+$/) print h " HEAD " p }'
+        { i = index($0, " "); if (!i) next; if (((ENVIRON["MODE"] == "drop") ? 1 : 0) == ((substr($0, i + 1) in skip) ? 1 : 0)) print }'
+}
+
+# Read the refs and the worktree list into snap_refs and snap_wts, unless
+# this phase has read them already, with git's errors in file $1. Outside a
+# run, read them every time.
+held_read() {
+    if [ "$snap_ok" = 1 ] && [ -n "${job_cache:-}" ]; then return 0; fi
+    snap_ok=0
+    debug "reading the refs and worktrees"
+    snap_refs="$(git for-each-ref --format='%(objectname) %(refname)' 2> "$1")" || return 1
+    snap_wts="$(git worktree list --porcelain 2> "$1")" || return 1
+    snap_ok=1
+}
+
+# Print "<object> <refname>" for each ref and "<commit> worktree <path>" for
+# each worktree HEAD in the snapshot.
+held_candidates() {
+    local i=0 h
+    if [ -n "$snap_refs" ]; then printf '%s\n' "$snap_refs"; fi
+    wt_parse "$snap_wts"
+    while [ "$i" -lt "${#wt_paths[@]}" ]; do
+        h="${wt_heads[i]}"
+        # No HEAD line (a bare repository), or all zeros (no commit yet).
+        if [ -n "$h" ] && [ -n "${h//0/}" ]; then echo "$h worktree ${wt_paths[i]}"; fi
+        i=$((i + 1))
+    done
 }
 
 # Make held.$1 (tips or all) in directory $2 from the tips in held.refs.
@@ -764,12 +830,37 @@ held_make() {
     fi
 }
 
+# Make held.only in directory $1: "<object>\t<label>" for each tree and blob
+# in the history of a ref or worktree in held.dropped (those held_skip names)
+# and in no history of the holders in held.refs, such as "branch feat". The
+# walk of each stops at the holders' history, so it covers only what is its
+# own. Return 1 with lo_reason set when git fails.
+held_make_only() {
+    local d="$1" obj name label
+    [ -f "$d/held.only" ] && return 0
+    : > "$d/held.only.tmp"
+    while IFS=' ' read -r obj name; do
+        case "$name" in
+            refs/heads/*) label="branch ${name#refs/heads/}" ;;
+            refs/remotes/*) label="remote branch ${name#refs/remotes/}" ;;
+            *) label="$name" ;;
+        esac
+        # ^<object> lines: rev-list --stdin takes no options in git before 2.42.
+        if ! { echo "$obj"; sed 's/^/^/' "$d/held.refs"; } | git rev-list --objects --stdin 2> "$d/held.err" \
+            | L="$label" LC_ALL=C awk '{ i = index($0, " "); if (i) { l = ENVIRON["L"]; gsub(/\t/, " ", l); print substr($0, 1, i - 1) "\t" l } }' >> "$d/held.only.tmp"; then
+            lo_reason="the content check failed: git rev-list: $(head -n 1 "$d/held.err"); review by hand"
+            return 1
+        fi
+    done < "$d/held.dropped"
+    mv "$d/held.only.tmp" "$d/held.only"
+}
+
 # Print the "<blob>\t<path>" lines of file $1 whose blob held.$2 in directory
 # $3 does not list. awk keeps only the blobs asked about in memory, and reads
 # the whole list, so rev-list's output never meets a closed pipe.
 held_filter() {
     LC_ALL=C awk '
-        NR == FNR {
+        FILENAME == ARGV[1] {
             t = index($0, "\t"); h[NR] = substr($0, 1, t - 1); l[NR] = $0
             want[h[NR]] = 1; n = NR; next
         }
@@ -778,31 +869,30 @@ held_filter() {
     ' "$1" "$3/held.$2"
 }
 
-# For the self-test only: GIT_CLEANUP_TEST_REFS_HOOK names a command that
-# lo_unheld runs with "fingerprint" right before it reads the refs and with
-# "build" right after, so that a test can move refs between those steps.
-refs_hook() { if [ -n "${GIT_CLEANUP_TEST_REFS_HOOK:-}" ]; then "$GIT_CLEANUP_TEST_REFS_HOOK" "$1"; fi; }
-
-# Print the path of each "<blob>\t<path>" line of file $1 (not empty) whose
-# blob is not held. $2 is a scratch directory. Return 1 with lo_reason set
-# when git fails.
+# For each "<blob>\t<path>" line of file $1 whose blob is not held, print
+# "<note>\t<path>", where the note says what holds it: "held only by branch
+# feat, which this run deletes" when only refs or worktrees held_skip names
+# do, else "in no ref's history". $2 is a scratch directory. Return 1 with
+# lo_reason set when git fails.
 lo_unheld() {
-    local w="$2" d="${job_cache:-}" fp
+    local w="$2" d="${job_cache:-}" fp skip
     # Without the job cache (not in a run), nothing is kept between calls.
     if [ -z "$d" ] || [ ! -d "$d" ]; then d="$w" held_fp=""; fi
-    refs_hook fingerprint
-    if ! fp="$(held_refs 2> "$w/err")"; then
+    if ! held_read "$w/err"; then
         lo_reason="the content check failed: could not read the refs: $(head -n 1 "$w/err"); review by hand"
         return 1
     fi
-    refs_hook build
+    skip="$(held_skip)"
+    held_candidates > "$w/cand" || return 1
+    fp="$(cat "$w/cand"; echo '--'; printf '%s\n' "$skip")"
     if [ "$fp" != "$held_fp" ]; then
         if [ -n "$held_fp" ]; then debug "refs changed; the lists of objects git holds are made again"; fi
-        rm -f "$d/held.tips" "$d/held.all"
+        rm -f "$d/held.tips" "$d/held.all" "$d/held.only"
         held_fp=""
         # Object names, not ref names, so that rev-list walks from the tips
         # read here even when a ref moves before it runs.
-        printf '%s\n' "$fp" | cut -d ' ' -f 1 | LC_ALL=C sort -u > "$d/held.refs" || return 1
+        skip_filter keep "$skip" < "$w/cand" | cut -d ' ' -f 1 | LC_ALL=C sort -u > "$d/held.refs" || return 1
+        skip_filter drop "$skip" < "$w/cand" > "$d/held.dropped" || return 1
         held_fp="$fp"
     fi
     if [ ! -f "$d/held.all" ]; then
@@ -814,7 +904,39 @@ lo_unheld() {
     else
         held_filter "$1" all "$d" > "$w/unheld.all" || return 1
     fi
-    cut -f 2- "$w/unheld.all"
+    [ -s "$w/unheld.all" ] || return 0
+    if [ -s "$d/held.dropped" ]; then
+        held_make_only "$d" || { held_fp=""; return 1; }
+    else
+        : > "$d/held.only"
+    fi
+    # FILENAME, not NR == FNR, as held.only may be empty.
+    LC_ALL=C awk -F '\t' '
+        FILENAME == ARGV[1] {
+            if (!(($1, $2) in seen)) {
+                seen[$1, $2] = 1
+                by[$1] = ($1 in by) ? by[$1] SUBSEP $2 : $2
+            }
+            next
+        }
+        {
+            t = index($0, "\t"); h = substr($0, 1, t - 1); path = substr($0, t + 1)
+            if (!(h in by)) { print "in no ref'\''s history\t" path; next }
+            n = split(by[h], l, SUBSEP); s = ""; loc = 0; rem = 0
+            for (i = 1; i <= n; i++) {
+                s = s (i == 1 ? "" : (i == n ? " and " : ", ")) l[i]
+                if (l[i] ~ /^remote branch /) rem = 1; else loc = 1
+            }
+            v = (loc && rem) ? "deletes or lists for deletion" : (rem ? "lists for deletion" : "deletes")
+            print "held only by " s ", which this run " v "\t" path
+        }
+    ' "$d/held.only" "$w/unheld.all" > "$w/unheld.notes" || return 1
+    # Fail closed if a line went missing.
+    if [ "$(wc -l < "$w/unheld.notes" | tr -d " ")" != "$(wc -l < "$w/unheld.all" | tr -d " ")" ]; then
+        lo_reason="the content check failed: could not name what holds the files; review by hand"
+        return 1
+    fi
+    cat "$w/unheld.notes"
 }
 
 # leftover_check for directory $1, with scratch files in directory $2.
@@ -850,7 +972,9 @@ leftover_check_in() {
         return 1
     fi
     if [ "$n" -gt 0 ]; then
-        if ! git hash-object --stdin-paths < "$w/files" > "$w/hashes" 2> "$w/err"; then
+        # --no-filters: hash the bytes on disk, not what .gitattributes filters
+        # (eol, LFS) would make of them for this path.
+        if ! git hash-object --stdin-paths --no-filters < "$w/files" > "$w/hashes" 2> "$w/err"; then
             lo_reason="the content check failed: git hash-object: $(head -n 1 "$w/err"); review by hand"
             return 1
         fi
@@ -907,11 +1031,11 @@ leftover_check_in() {
             [ -n "$lo_reason" ] || lo_reason="the content check failed: could not check which blobs git holds; review by hand"
             return 1
         fi
-        while IFS= read -r f; do
+        while IFS=$'\t' read -r t f; do
             if [ -L "$f" ]; then
-                lack "${f#"$d"/}" "symlink, in no ref's history"
+                lack "${f#"$d"/}" "symlink, $t"
             else
-                lack_file "$f" "in no ref's history"
+                lack_file "$f" "$t"
             fi
         done < "$w/unheld.paths"
     fi
@@ -963,7 +1087,7 @@ cleanup() {
 
     # ---- worktrees ----
     local -a wt_delete=() wt_delete_branch=()
-    local kept_wt_branches="" path="" head="" branch="" locked=0 line wt_list
+    local kept_wt_branches="" path="" head="" branch="" locked=0 i line wt_list
     # Stop rather than miss a checked-out branch: git older than 2.17 cannot
     # list worktrees in the porcelain format this relies on.
     if ! wt_list="$(git worktree list --porcelain 2>&1)"; then
@@ -1050,15 +1174,15 @@ cleanup() {
         fi
         path="" head="" branch="" locked=0
     }
-    while IFS= read -r line; do
-        case "$line" in
-            "worktree "*) flush_wt; path="${line#worktree }" ;;
-            "HEAD "*) head="${line#HEAD }" ;;
-            "branch "*) branch="${line#branch refs/heads/}" ;;
-            locked*) locked=1 ;;
-        esac
-    done <<< "$wt_list"
-    flush_wt
+    # Nothing flush_wt calls parses a worktree list again, so the arrays stay
+    # as wt_parse left them.
+    wt_parse "$wt_list"
+    i=0
+    while [ "$i" -lt "${#wt_paths[@]}" ]; do
+        path="${wt_paths[i]}" head="${wt_heads[i]}" branch="${wt_branches[i]}" locked="${wt_locked[i]}"
+        flush_wt
+        i=$((i + 1))
+    done
 
     # ---- local branches ----
     # Sorted out before the leftover directories, as a blob that only a
@@ -1073,22 +1197,38 @@ cleanup() {
             echo "  KEEP    $b  open PR"
         elif contains_line "$kept_wt_branches" "$b"; then
             echo "  KEEP    $b  checked out in a kept worktree"
-        elif in_main "$b"; then
+        elif in_main "refs/heads/$b"; then
             echo "  DELETE  $b  all commits in $base"
             br_delete+=("$b")
         else
-            n="$(git cherry "$base" "$b" | grep -c '^+' || true)"
+            n="$(git cherry "$base" "refs/heads/$b" | grep -c '^+' || true)"
             echo "  KEEP    $b  $n commit(s) not in $base (unmerged):"
-            git cherry -v "$base" "$b" | grep '^+' | cut -c3-100 | sed 's/^/            /'
+            git cherry -v "$base" "refs/heads/$b" | grep '^+' | cut -c3-100 | sed 's/^/            /'
             br_unmerged+=("$b")
         fi
-    done < <(git for-each-ref --format='%(refname:short)' refs/heads) > "$job_cache/branches.out"
+        # Full ref names, as refname:short would print heads/v1 for a branch
+        # v1 when a tag v1 exists too.
+    done < <(git for-each-ref --format='%(refname)' refs/heads | sed 's#^refs/heads/##') > "$job_cache/branches.out"
     if [ "$include_unmerged" = 1 ] && [ "${#br_unmerged[@]}" -gt 0 ]; then
         br_delete+=("${br_unmerged[@]}")
     fi
-    held_skip_br="" held_skip_wt=""
-    if [ "${#br_delete[@]}" -gt 0 ]; then held_skip_br="$(printf '%s\n' "${br_delete[@]}")"; fi
-    if [ "${#wt_delete[@]}" -gt 0 ]; then held_skip_wt="$(printf '%s\n' "${wt_delete[@]}")"; fi
+
+    # ---- remote branches: listed only ----
+    # Also sorted out before the leftover directories, as the remote branches
+    # listed for deletion do not hold blobs either; printed below.
+    local remote_merged=""
+    while IFS= read -r b; do
+        b="${b#refs/remotes/"$remote"/}"
+        if [ "$b" = HEAD ] || [ "$b" = "$main_branch" ]; then continue; fi
+        contains_line "$open_prs" "$b" && continue
+        if in_main "refs/remotes/$remote/$b"; then remote_merged="$remote_merged $b"; fi
+    done < <(git for-each-ref --format='%(refname)' "refs/remotes/$remote")
+
+    # The plan the leftover checks leave out of the holders (held_skip).
+    plan_br="" plan_remote="" plan_wt="" late_kept="" late_kept_wt=""
+    if [ "${#br_delete[@]}" -gt 0 ]; then plan_br="$(printf '%s\n' "${br_delete[@]}")"; fi
+    if [ "${#wt_delete[@]}" -gt 0 ]; then plan_wt="$(printf '%s\n' "${wt_delete[@]}")"; fi
+    for b in $remote_merged; do plan_remote="$plan_remote$b"$'\n'; done
 
     # ---- leftover directories under <main worktree>/.claude/worktrees ----
     local -a lo_delete=()
@@ -1127,14 +1267,6 @@ cleanup() {
     echo "== Local branches"
     cat "$job_cache/branches.out"
 
-    # ---- remote branches: listed only ----
-    local remote_merged=""
-    while IFS= read -r b; do
-        b="${b#refs/remotes/"$remote"/}"
-        if [ "$b" = HEAD ] || [ "$b" = "$main_branch" ]; then continue; fi
-        contains_line "$open_prs" "$b" && continue
-        if in_main "$remote/$b"; then remote_merged="$remote_merged $b"; fi
-    done < <(git for-each-ref --format='%(refname)' "refs/remotes/$remote")
     echo
     echo "== Remote branches in $base (not deleted by this script)"
     if [ -n "$remote_merged" ]; then
@@ -1157,10 +1289,12 @@ cleanup() {
     backup_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)/cleanup-backups"
     mkdir -p "$backup_dir"
     backup="$backup_dir/branches.$(date +%Y%m%d-%H%M%S).txt"
-    git for-each-ref --format='%(refname:short) %(objectname)' refs/heads > "$backup"
+    git for-each-ref --format='%(refname:lstrip=2) %(objectname)' refs/heads > "$backup"
     echo "Branch tips saved to $backup"
 
-    local p i late_kept="" failed=0
+    local p failed=0 removed
+    # A new phase: the leftover checks read the refs and worktrees again.
+    snap_ok=0
     if [ "${#wt_delete[@]}" -gt 0 ]; then
         for i in "${!wt_delete[@]}"; do
             p="${wt_delete[$i]}"
@@ -1172,12 +1306,9 @@ cleanup() {
             reason="$(in_use_reason "$p")"
             if [ -n "$reason" ]; then
                 echo "kept worktree $p: $reason (checked again before deleting)"
-                late_kept="$late_kept"$'\n'"${wt_delete_branch[$i]}"
                 # The worktree and its branch stay, so they hold blobs again.
-                held_skip_wt="$(grep -vxF -- "$p" <<<"$held_skip_wt" || true)"
-                if [ -n "${wt_delete_branch[$i]}" ]; then
-                    held_skip_br="$(grep -vxF -- "${wt_delete_branch[$i]}" <<<"$held_skip_br" || true)"
-                fi
+                late_kept="$late_kept"$'\n'"${wt_delete_branch[$i]}"
+                late_kept_wt="$late_kept_wt"$'\n'"$p"
                 continue
             fi
             # Clear Python bytecode caches first, which leaves git less to
@@ -1190,7 +1321,12 @@ cleanup() {
                 find "$p" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
                 echo "cleared __pycache__ in $p"
             fi
-            if git worktree remove "$p"; then
+            removed=0
+            if git worktree remove "$p"; then removed=1; fi
+            # The worktree list has changed, and refs may have too: the next
+            # leftover check reads them again.
+            snap_ok=0
+            if [ "$removed" = 1 ]; then
                 echo "removed worktree $p"
             elif [ ! -d "$p" ]; then
                 failed=1
@@ -1209,6 +1345,9 @@ cleanup() {
             else
                 echo "  KEEP    $p  git unregistered it but left files; $lo_reason" >&2
                 print_lo_examples >&2
+                # git deleted part of it, and the branch may hold the only
+                # other copy of what it deleted: keep the branch too.
+                late_kept="$late_kept"$'\n'"${wt_delete_branch[$i]}"
                 failed=1
             fi
         done
@@ -1252,7 +1391,7 @@ cleanup() {
     if [ "${#br_delete[@]}" -gt 0 ]; then
         for b in "${br_delete[@]}"; do
             if contains_line "$late_kept" "$b"; then
-                echo "kept branch $b: checked out in a kept worktree"
+                echo "kept branch $b: its worktree was kept"
                 continue
             fi
             if git branch -D -q "$b"; then echo "deleted branch $b"; else failed=1; fi
@@ -1899,7 +2038,10 @@ EOF
     # --stdin-paths` drops its last line, as a file vanishing during the
     # check would; with STUB_GIT_REVLIST=fail, `git rev-list --objects`
     # fails, and with STUB_GIT_REFS=fail, the `git for-each-ref` that lists
-    # the refs holding blobs.
+    # the refs holding blobs. With STUB_GIT_REFS=race, that for-each-ref
+    # adds refs/test/race at $STUB_RACE_COMMIT right after its first run and
+    # deletes it right before its next, marking each step with a file named
+    # $STUB_RACE.added or $STUB_RACE.deleted.
     (
         set -e
         mkdir -p "$tmp/bin-git"
@@ -1922,6 +2064,16 @@ esac
 if [ "$1 $2" = "for-each-ref --format=%(objectname) %(refname)" ] && [ "${STUB_GIT_REFS:-}" = fail ]; then
     echo "fatal: stub: cannot read the refs" >&2
     exit 128
+fi
+if [ "$1 $2" = "for-each-ref --format=%(objectname) %(refname)" ] && [ "${STUB_GIT_REFS:-}" = race ]; then
+    if [ -e "$STUB_RACE.added" ] && [ ! -e "$STUB_RACE.deleted" ]; then
+        "$real" update-ref -d refs/test/race && : > "$STUB_RACE.deleted"
+    fi
+    "$real" "$@" || exit
+    if [ ! -e "$STUB_RACE.added" ]; then
+        "$real" update-ref refs/test/race "$STUB_RACE_COMMIT" && : > "$STUB_RACE.added"
+    fi
+    exit 0
 fi
 if [ "$1 $2" = "rev-list --objects" ] && [ "${STUB_GIT_REVLIST:-}" = fail ]; then
     echo "fatal: stub: rev-list failed" >&2
@@ -2022,6 +2174,7 @@ EOF
     echo "leftover whose content is only staged:"
     out="$(GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" 2>&1)"
     count_lines "the history is walked once for every leftover" 1 '^debug: listing the objects in the whole history$'
+    count_lines "the refs are read once for every leftover" 1 '^debug: reading the refs and worktrees$'
     expect "a leftover with a change only staged is kept" 'KEEP    .*/lo-staged  not a registered worktree; 2 file\(s\) git does not hold'
     expect "the staged file is named" "^            a\\.txt \\(in no ref's history\\)$"
     expect "the staged symlink is named" "^            link \\(symlink, in no ref's history\\)$"
@@ -2078,12 +2231,12 @@ EOF
     if [ -f "$tmp/work/.claude/worktrees/lo-tagged/t.txt" ]; then echo "  ok    lo-tagged kept"; else echo "  FAIL  lo-tagged should be kept"; fails=$((fails + 1)); fi
 
     # A blob counts as held only when a ref or worktree HEAD that the run
-    # does not delete holds it. In cp-work, feat changed line 1 of a.txt and
-    # main changed line 10 and then cherry-picked feat, so feat counts as
-    # merged, but feat's a.txt is in no history of main. The leftover lo
-    # holds feat's a.txt, and the worktree cp-wt has feat checked out. unm
-    # has a commit main lacks, which adds u.txt; the leftover lo-unm holds
-    # u.txt.
+    # does not delete, or list for deletion, holds it. In cp-work, feat
+    # changed line 1 of a.txt and was pushed, and main changed line 10 and
+    # then cherry-picked feat, so feat and origin/feat count as merged, but
+    # feat's a.txt is in no history of main. The leftover lo holds feat's
+    # a.txt, and the worktree cp-wt has feat checked out. unm has a commit
+    # main lacks, which adds u.txt; the leftover lo-unm holds u.txt.
     (
         set -e
         cd "$tmp"
@@ -2092,9 +2245,13 @@ EOF
         git checkout -q -b main
         printf '%s\n' 1 2 3 4 5 6 7 8 9 10 > a.txt && git add a.txt && git commit -qm A
         git remote add origin ../cp-origin.git && git push -q origin main
-        git checkout -q -b feat && printf '%s\n' one 2 3 4 5 6 7 8 9 10 > a.txt && git commit -qam F
-        git checkout -q main && printf '%s\n' 1 2 3 4 5 6 7 8 9 ten > a.txt && git commit -qam M
-        git cherry-pick feat >/dev/null && git push -q origin main
+        git checkout -q -b feat
+        printf '%s\n' one 2 3 4 5 6 7 8 9 10 > a.txt && git commit -qam F
+        git push -q origin feat
+        git checkout -q main
+        printf '%s\n' 1 2 3 4 5 6 7 8 9 ten > a.txt && git commit -qam M
+        git cherry-pick feat >/dev/null
+        git push -q origin main
         git checkout -q -b unm && echo u > u.txt && git add u.txt && git commit -qm U
         git checkout -q main
         printf '.claude/\n' >> .git/info/exclude
@@ -2108,19 +2265,21 @@ EOF
     echo "leftover held by a branch the run keeps (dry run):"
     out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" 2>&1)"
     expect "feat is kept with its locked worktree" '^  KEEP    feat  checked out in a kept worktree'
+    expect "origin/feat is listed for deletion" 'git push origin --delete feat$'
     expect "a leftover held by the kept feat is deleted" 'DELETE  .*/\.claude/worktrees/lo  not a registered worktree; nothing would be lost'
     expect "a leftover held by the kept unmerged unm is deleted" 'DELETE  .*/\.claude/worktrees/lo-unm  not a registered worktree; nothing would be lost'
 
-    echo "leftover held only by a branch and worktree the run deletes (dry run):"
+    echo "leftover held only by a branch, remote branch and worktree the run deletes or lists (dry run):"
     git -C "$tmp/cp-work" worktree unlock "$tmp/cp-wt"
     out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" 2>&1)"
     expect "the worktree on feat is deleted" 'DELETE  .*/cp-wt  \[feat\] clean, all commits in origin/main'
     expect "feat counts as merged" '^  DELETE  feat  all commits in origin/main'
-    expect "a leftover held only by feat is kept" 'KEEP    .*/\.claude/worktrees/lo  not a registered worktree; 1 file\(s\) git does not hold'
-    expect "its file is named" "^            a\\.txt \\(in no ref's history\\)$"
+    expect "a leftover held only by them is kept" 'KEEP    .*/\.claude/worktrees/lo  not a registered worktree; 1 file\(s\) git does not hold'
+    expect "its file is named with what holds it" "^            a\\.txt \\(held only by branch feat, remote branch origin/feat and worktree .*/cp-wt, which this run deletes or lists for deletion\\)$"
     expect "a leftover held by the kept unmerged unm is still deleted" 'DELETE  .*/\.claude/worktrees/lo-unm  not a registered worktree; nothing would be lost'
     out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" --include-unmerged 2>&1)"
     expect "with --include-unmerged, a leftover held only by unm is kept" 'KEEP    .*/\.claude/worktrees/lo-unm  not a registered worktree; 1 file\(s\) git does not hold'
+    expect "its file is named as held only by unm" "^            u\\.txt \\(held only by branch unm, which this run deletes\\)$"
 
     echo "leftover held only by a branch the run deletes (--execute):"
     out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" --execute 2>&1)" || true
@@ -2131,38 +2290,107 @@ EOF
         echo "  ok    the leftover held only by feat was not removed"
     fi
     if [ -f "$tmp/cp-work/.claude/worktrees/lo/a.txt" ]; then echo "  ok    lo kept"; else echo "  FAIL  lo should be kept"; fails=$((fails + 1)); fi
+    out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" 2>&1)"
+    expect "afterwards, only the listed origin/feat holds it" "^            a\\.txt \\(held only by remote branch origin/feat, which this run lists for deletion\\)$"
+
+    # A branch and a tag both named v1. Branch v1 changed line 2 of a.txt,
+    # and main changed line 9 and then cherry-picked v1 (lines far enough
+    # apart that the change's context, and so git cherry's patch ID, stays
+    # the same); tag v1 points to a
+    # commit that holds t.txt. lo-v1b holds branch v1's a.txt and lo-v1t
+    # holds t.txt.
+    (
+        set -e
+        cd "$tmp/cp-work"
+        git checkout -q -b v1
+        printf '%s\n' one two 3 4 5 6 7 8 9 ten > a.txt && git commit -qam V2
+        git checkout -q main
+        printf '%s\n' one 2 3 4 5 6 7 8 nine ten > a.txt && git commit -qam N9
+        git cherry-pick v1 >/dev/null
+        git push -q origin main
+        t="$(echo 'tag v1' | git hash-object -w --stdin)"
+        git tag v1 "$(git commit-tree -p main -m t "$(printf '100644 blob %s\tt.txt\n' "$t" | git mktree)")"
+        lo=.claude/worktrees
+        mkdir -p $lo/lo-v1b $lo/lo-v1t
+        git show refs/heads/v1:a.txt > $lo/lo-v1b/a.txt && echo 'tag v1' > $lo/lo-v1t/t.txt
+    ) || { echo "FAIL: could not build the v1 fixture"; return 1; }
+
+    echo "a branch and a tag with the same name (--execute):"
+    out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" --execute 2>&1)" || true
+    expect "branch v1 is listed by its name" '^  DELETE  v1  all commits in origin/main'
+    expect "a leftover held only by branch v1 is kept" 'KEEP    .*/\.claude/worktrees/lo-v1b  not a registered worktree; 1 file\(s\) git does not hold'
+    expect "its file is named as held only by branch v1" "^            a\\.txt \\(held only by branch v1, which this run deletes\\)$"
+    expect "a leftover held by tag v1 is deleted" 'DELETE  .*/\.claude/worktrees/lo-v1t  not a registered worktree; nothing would be lost'
+    expect "branch v1 is deleted" '^deleted branch v1$'
+    expect_ref absent v1 "$tmp/cp-work"
+    if git -C "$tmp/cp-work" rev-parse -q --verify refs/tags/v1 >/dev/null; then echo "  ok    tag v1 kept"; else echo "  FAIL  tag v1 should be kept"; fails=$((fails + 1)); fi
+    if [ -f "$tmp/cp-work/.claude/worktrees/lo-v1b/a.txt" ]; then echo "  ok    lo-v1b kept"; else echo "  FAIL  lo-v1b should be kept"; fails=$((fails + 1)); fi
+
+    # A copy of a committed file with CRLF line endings, under * text=auto:
+    # git's filters would turn it into the committed blob, but its bytes are
+    # not in git.
+    (
+        set -e
+        cd "$tmp/cp-work"
+        echo '* text=auto' > .git/info/attributes
+        mkdir .claude/worktrees/lo-crlf
+        awk '{ printf "%s\r\n", $0 }' a.txt > .claude/worktrees/lo-crlf/a.txt
+    ) || { echo "FAIL: could not build the CRLF fixture"; return 1; }
+
+    echo "a CRLF copy of a committed file under * text=auto:"
+    out="$(bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" 2>&1)"
+    expect "the leftover is kept" 'KEEP    .*/\.claude/worktrees/lo-crlf  not a registered worktree; 1 file\(s\) git does not hold'
+    rm -rf "$tmp/cp-work/.claude/worktrees/lo-crlf" "$tmp/cp-work/.git/info/attributes"
+
+    # A worktree whose removal fails halfway (the stub git above) when its
+    # content is held only by its own branch. hr changed line 5 of a.txt,
+    # and main changed line 10 and then cherry-picked hr.
+    (
+        set -e
+        cd "$tmp/cp-work"
+        git checkout -q -b hr
+        printf '%s\n' one two 3 4 five 6 7 8 nine ten > a.txt && git commit -qam H5
+        git checkout -q main
+        printf '%s\n' one two 3 4 5 6 7 8 nine TEN > a.txt && git commit -qam T10
+        git cherry-pick hr >/dev/null
+        git push -q origin main
+        git worktree add -q "$tmp/wt-fail-hr" hr
+    ) || { echo "FAIL: could not build the half-removed fixture"; return 1; }
+
+    echo "half-removed worktree held only by its own branch (stub git, --execute):"
+    out="$(PATH="$tmp/bin-git:$PATH" bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" --execute 2>&1)" || true
+    expect "hr is listed for deletion" '^  DELETE  hr  all commits in origin/main'
+    expect "what git left is kept" 'KEEP    .*/wt-fail-hr  git unregistered it but left files; 1 file\(s\) git does not hold'
+    expect "its file is named as held only by hr" "^            a\\.txt \\(held only by branch hr, which this run deletes\\)$"
+    expect "hr is kept with it" '^kept branch hr: its worktree was kept$'
+    expect_ref present hr "$tmp/cp-work"
+    if [ -f "$tmp/wt-fail-hr/a.txt" ]; then echo "  ok    wt-fail-hr kept"; else echo "  FAIL  wt-fail-hr should be kept"; fails=$((fails + 1)); fi
 
     # The lists of objects git holds must be those of the refs the run read.
-    # A hook adds refs/test/race, whose commit holds r.txt, right after the
-    # first check reads the refs, and deletes it right before the next check
-    # reads them, so the refs then match what the first check read. The
-    # leftover lo-race holds r.txt, which nothing else holds.
+    # With STUB_GIT_REFS=race, the stub git adds refs/test/race, whose commit
+    # holds r.txt, right after the first read of the refs, and deletes it
+    # right before the next read, so the refs then match what the first read
+    # saw. lo-race holds r.txt, which nothing else holds; lo-ok holds a.txt
+    # as on main, so --execute checks it again and reads the refs again.
     (
         set -e
         cd "$tmp/cp-work"
         r="$(echo race | git hash-object -w --stdin)"
-        c="$(git commit-tree -p main -m race "$(printf '100644 blob %s\tr.txt\n' "$r" | git mktree)")"
-        mkdir .claude/worktrees/lo-race && echo race > .claude/worktrees/lo-race/r.txt
-        {
-            printf '#!/bin/sh\ns='\''%s'\''\nc=%s\n' "$tmp/refs-hook" "$c"
-            cat <<'EOF'
-case "$1" in
-    build) if [ ! -e "$s.added" ]; then git update-ref refs/test/race "$c" && : > "$s.added"; fi ;;
-    fingerprint) if [ -e "$s.added" ] && [ ! -e "$s.deleted" ]; then git update-ref -d refs/test/race && : > "$s.deleted"; fi ;;
-esac
-EOF
-        } > "$tmp/refs-hook"
-        chmod +x "$tmp/refs-hook"
-    ) || { echo "FAIL: could not build the refs-hook fixture"; return 1; }
+        git commit-tree -p main -m race "$(printf '100644 blob %s\tr.txt\n' "$r" | git mktree)" > "$tmp/race-commit"
+        mkdir .claude/worktrees/lo-race .claude/worktrees/lo-ok
+        echo race > .claude/worktrees/lo-race/r.txt && cp a.txt .claude/worktrees/lo-ok/
+    ) || { echo "FAIL: could not build the race fixture"; return 1; }
 
-    echo "a ref added after the refs are read and deleted before the next read (hook, --execute):"
-    out="$(GIT_CLEANUP_TEST_REFS_HOOK="$tmp/refs-hook" bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" --execute 2>&1)" || true
-    if [ -e "$tmp/refs-hook.added" ] && [ -e "$tmp/refs-hook.deleted" ]; then
-        echo "  ok    the hook added and deleted the ref during the run"
+    echo "a ref added after the refs are read and deleted before the next read (stub git, --execute):"
+    out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_REFS=race STUB_RACE="$tmp/race" STUB_RACE_COMMIT="$(cat "$tmp/race-commit")" \
+        bash "$script" --no-gh --recent-minutes 0 "$tmp/cp-work" --execute 2>&1)" || true
+    if [ -e "$tmp/race.added" ] && [ -e "$tmp/race.deleted" ]; then
+        echo "  ok    the stub added and deleted the ref during the run"
     else
-        echo "  FAIL  the hook did not add and delete the ref"; fails=$((fails + 1))
+        echo "  FAIL  the stub did not add and delete the ref"; fails=$((fails + 1))
     fi
     expect "the leftover is kept" 'KEEP    .*/\.claude/worktrees/lo-race  not a registered worktree; 1 file\(s\) git does not hold'
+    expect "the leftover held by main is removed" '^removed leftover .*/\.claude/worktrees/lo-ok \(all content in git\)$'
     if [ -f "$tmp/cp-work/.claude/worktrees/lo-race/r.txt" ]; then echo "  ok    lo-race kept"; else echo "  FAIL  lo-race should be kept"; fails=$((fails + 1)); fi
 
     # A branch with far more unmerged commits than two pipe buffers (64 KiB
