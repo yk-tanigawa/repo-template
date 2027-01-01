@@ -20,11 +20,12 @@ Checks (the name in brackets is the one used in the report and in fail_on):
               inverse document frequency (TF-IDF) cosine similarity)
   [restated]  a sentence or bullet of a pointer file that is nearly the same
               as a sentence of a canonical doc; both need rule_min_words
-              distinct words
+              distinct words outside code spans, link targets and file paths
   [rule]      a rule-like bullet or sentence of a pointer file, with no
               pointer of its own, whose informative words are mostly covered
               by one canonical sentence: the rule is restated (or has
-              drifted) instead of pointed to
+              drifted) instead of pointed to; that canonical sentence needs
+              rule_min_words such words too
   [decision]  a bullet or paragraph of a pointer file, with no pointer of
               its own, that says who decides, asks or approves (the words in
               decision_pattern): such rules drift most and belong in one
