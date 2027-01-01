@@ -14,7 +14,7 @@ Canonical doc: `docs/manager-agent.md` ("Departures From a Written Rule"), which
 
 ## Steps
 
-1. Read the allowances already recorded: the `Allowed departures:` lines on the pull request, or on the issue or pull request where the text is posted. The findings leave out what those lines allow ("Merging Pull Requests" and "Departures From a Written Rule" in `docs/manager-agent.md`).
+1. Read the `Allowed departures:` lines in only two places: the review records on the pull request, for its changes, and the text under check, for that text. The findings leave out what those lines allow ("Merging Pull Requests" and "Departures From a Written Rule" in `docs/manager-agent.md`).
 2. Read these sections in full:
    - `docs/integrity.md` "Reporting What Was Done".
    - `docs/writing-guide.md` "Sentence and Paragraph Style", "Links and Paths", "References Involving a Private Repository", "Personal Information", and "Pull Request Descriptions".
