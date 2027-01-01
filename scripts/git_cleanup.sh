@@ -66,9 +66,9 @@
 # holds, or is identical to the same path in the main checkout (such as
 # .env.local), every symlink matches the same path in the main checkout (such
 # as _data) or is a tracked symlink, and a top-level .git file only points to a
-# git dir. git holds a content when it is a blob that a commit reachable from a
-# ref or a worktree's HEAD, or the index of a registered worktree, refers to; a
-# blob only `git add` wrote, in a worktree whose index is gone, does not count.
+# git dir. git holds a content when it is a blob in the history of a ref or of
+# a worktree's HEAD; a blob only `git add` wrote does not count, nor does the
+# index of any worktree, an older stash, or a reflog.
 # Any other entry, or a failed or short hash-object, cat-file or rev-list run,
 # keeps the directory. The in-use checks above apply, with "changed
 # recently" meaning any file in it. --execute checks registration and content
@@ -666,17 +666,18 @@ registered_paths() {
 # nothing would be lost: every entry outside __pycache__/ directories is
 #   - a regular file whose content is a blob git holds: one in this
 #     repository's object store (git hash-object, then git cat-file
-#     --batch-check, one process each) that something reachable refers to
-#     (see lo_unheld), or
+#     --batch-check, one process each) that is in the history of a ref or of
+#     a worktree's HEAD (see lo_unheld), or
 #   - a regular file or symlink identical to the one at the same relative path
 #     in the main worktree ($main_wt), such as the .env.local and _data link
 #     that make worktree-setup puts in a worktree, or
 #   - a symlink whose target text is a blob git holds (a tracked symlink), or
 #   - a .git file at the top that only points to a git dir ("gitdir: ...").
 # Anything else, including fifos, sockets and devices, is something git lacks.
-# A blob that is only in the object store, such as what `git add` wrote in a
-# worktree whose index went with its registration, is not held: nothing
-# refers to it, and gc prunes it.
+# A blob that is only in the object store, such as what `git add` wrote, is
+# not held: once the worktree's index is gone, nothing refers to it, and gc
+# prunes it. Indexes do not count even while their worktree is registered, as
+# an index is as short-lived as a reflog.
 # Return 1 to keep the directory, with lo_reason set and up to 5 entries git
 # lacks in lo_examples. The check fails closed: if find, hash-object, cat-file
 # or rev-list fails, or prints a different number of lines than there are
@@ -700,14 +701,16 @@ leftover_check() {
     return "$rc"
 }
 
-# Print the path of each "<blob>\t<path>" line of file $1 whose blob nothing
-# reachable refers to: no tree of a commit reachable from a ref (refs/, tags
-# and stashes included) or from the HEAD of any worktree, and no index of a
-# registered worktree. Reflogs do not count, as they expire. $2 is a scratch
-# directory. Return 1 when git rev-list fails.
+# Print the path of each "<blob>\t<path>" line of file $1 whose blob is in no
+# ref's history: no tree of a commit reachable from a ref under refs/ (tags
+# and refs/stash, the latest stash, included) or from the HEAD of any
+# worktree (git rev-list --all, which covers other worktrees' HEADs since
+# git 2.15). Indexes, older stashes and other reflog entries do not count, as
+# they are short-lived. $2 is a scratch directory. Return 1 when git rev-list
+# fails.
 #
 # Two passes, so that the usual case stays cheap: first the trees at those
-# tips and the indexes only (--no-walk), then, for the blobs not found there,
+# tips only (--no-walk), then, for the blobs not found there,
 # the whole history, as for a file that changed in main since the worktree
 # was cut. A blob no pass finds, such as one only `git add` wrote, costs the
 # full walk; one that is not in the object store at all never gets here.
@@ -720,7 +723,7 @@ lo_unheld() {
         # of it, so rev-list cannot die of SIGPIPE; a failing rev-list fails
         # the pipeline under pipefail.
         # shellcheck disable=SC2086  # $pass is one word, or none
-        if ! git rev-list --objects $pass --all --indexed-objects 2> "$w/err" \
+        if ! git rev-list --objects $pass --all 2> "$w/err" \
             | LC_ALL=C awk '
                 NR == FNR {
                     t = index($0, "\t"); h[NR] = substr($0, 1, t - 1); l[NR] = $0
@@ -823,9 +826,9 @@ leftover_check_in() {
         fi
         while IFS= read -r f; do
             if [ -L "$f" ]; then
-                lack "${f#"$d"/}" "symlink, in no commit or index"
+                lack "${f#"$d"/}" "symlink, in no ref's history"
             else
-                lack_file "$f" "in no commit or index"
+                lack_file "$f" "in no ref's history"
             fi
         done < "$w/unheld.paths"
     fi
@@ -1833,7 +1836,7 @@ EOF
     expect "a leftover with a new file is kept" 'KEEP    .*/wt-fail-new  git unregistered it but left files; 1 file\(s\) git does not hold'
     expect "the new file is named" '^            appeared\.txt$'
     expect "a leftover whose file is a blob nothing refers to is kept" 'KEEP    .*/wt-fail-staged  git unregistered it but left files; 1 file\(s\) git does not hold'
-    expect "the file is named as in no commit or index" '^            a\.txt \(in no commit or index\)$'
+    expect "the file is named as in no ref's history" "^            a\\.txt \\(in no ref's history\\)$"
     expect "the kept leftover counts as a failure" 'Some deletions failed'
     expect "listed leftover is removed" '^removed leftover .*/lo-short \(all content in git\)$'
     if [ -e "$tmp/wt-fail-ok" ]; then echo "  FAIL  wt-fail-ok should be removed"; fails=$((fails + 1)); else echo "  ok    wt-fail-ok removed"; fi
@@ -1850,7 +1853,11 @@ EOF
     #   lo-hist: h.txt as it was in the parent of the commit tag hist-tag
     #     points to: in history only, at no tip.
     #   lo-idx: a file whose content is staged, not committed, in the
-    #     registered worktree wt-idx, whose index refers to it.
+    #     registered worktree wt-idx. An index is as short-lived as a reflog,
+    #     so it does not count.
+    #   lo-stash-new and lo-stash-old: a.txt as stashed in the latest stash
+    #     and in the one before it. refs/stash holds only the latest; the
+    #     older ones are in its reflog, which does not count.
     (
         set -e
         cd "$tmp/work"
@@ -1870,20 +1877,31 @@ EOF
         echo 'staged in a registered worktree' > "$tmp/wt-idx/i.txt"
         git -C "$tmp/wt-idx" add i.txt
         mkdir $lo/lo-idx && cp "$tmp/wt-idx/i.txt" $lo/lo-idx/
-        backdate $lo/lo-staged $lo/lo-hist $lo/lo-idx
+        git worktree add -q --detach "$tmp/wt-stash" main
+        echo 'stash one' > "$tmp/wt-stash/a.txt" && git -C "$tmp/wt-stash" stash -q
+        echo 'stash two' > "$tmp/wt-stash/a.txt" && git -C "$tmp/wt-stash" stash -q
+        git worktree remove "$tmp/wt-stash"
+        mkdir $lo/lo-stash-old $lo/lo-stash-new
+        echo 'stash one' > $lo/lo-stash-old/a.txt && echo 'stash two' > $lo/lo-stash-new/a.txt
+        backdate $lo/lo-staged $lo/lo-hist $lo/lo-idx $lo/lo-stash-old $lo/lo-stash-new
     ) || { echo "FAIL: could not build the staged-content fixture"; return 1; }
 
     echo "leftover whose content is only staged:"
     out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "a leftover with a change only staged is kept" 'KEEP    .*/lo-staged  not a registered worktree; 2 file\(s\) git does not hold'
-    expect "the staged file is named" '^            a\.txt \(in no commit or index\)$'
-    expect "the staged symlink is named" '^            link \(symlink, in no commit or index\)$'
+    expect "the staged file is named" "^            a\\.txt \\(in no ref's history\\)$"
+    expect "the staged symlink is named" "^            link \\(symlink, in no ref's history\\)$"
     expect "a leftover with content in history only is deleted" 'DELETE  .*/lo-hist  not a registered worktree; nothing would be lost \(1 file'
-    expect "a leftover with content a registered index holds is deleted" 'DELETE  .*/lo-idx  not a registered worktree; nothing would be lost \(1 file'
+    expect "a leftover with content only a registered index holds is kept" 'KEEP    .*/lo-idx  not a registered worktree; 1 file\(s\) git does not hold'
+    expect "its file is named" "^            i\\.txt \\(in no ref's history\\)$"
+    expect "a leftover with content in the latest stash is deleted" 'DELETE  .*/lo-stash-new  not a registered worktree; nothing would be lost \(1 file'
+    expect "a leftover with content only in an older stash is kept" 'KEEP    .*/lo-stash-old  not a registered worktree; 1 file\(s\) git does not hold'
     out="$(bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
     if [ -f "$tmp/work/.claude/worktrees/lo-staged/a.txt" ]; then echo "  ok    lo-staged kept by --execute"; else echo "  FAIL  lo-staged should be kept"; fails=$((fails + 1)); fi
     if [ -e "$tmp/work/.claude/worktrees/lo-hist" ]; then echo "  FAIL  lo-hist should be removed"; fails=$((fails + 1)); else echo "  ok    lo-hist removed"; fi
-    if [ -e "$tmp/work/.claude/worktrees/lo-idx" ]; then echo "  FAIL  lo-idx should be removed"; fails=$((fails + 1)); else echo "  ok    lo-idx removed"; fi
+    if [ -f "$tmp/work/.claude/worktrees/lo-idx/i.txt" ]; then echo "  ok    lo-idx kept by --execute"; else echo "  FAIL  lo-idx should be kept"; fails=$((fails + 1)); fi
+    if [ -f "$tmp/work/.claude/worktrees/lo-stash-old/a.txt" ]; then echo "  ok    lo-stash-old kept by --execute"; else echo "  FAIL  lo-stash-old should be kept"; fails=$((fails + 1)); fi
+    if [ -e "$tmp/work/.claude/worktrees/lo-stash-new" ]; then echo "  FAIL  lo-stash-new should be removed"; fails=$((fails + 1)); else echo "  ok    lo-stash-new removed"; fi
 
     # A branch with far more unmerged commits than two pipe buffers (64 KiB
     # each) hold in `git cherry` output, built with git fast-import. A
