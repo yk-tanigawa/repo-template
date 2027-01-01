@@ -52,18 +52,27 @@
 # to the previous one is not read again, and only new jobs' scripts are read.
 # GIT_CLEANUP_SCHEDULER=slurm|sge|none overrides the scheduler detection,
 # GIT_CLEANUP_PROC_ROOT the /proc it reads, and GIT_CLEANUP_DEBUG=1 prints
-# what the job check reads (the self-test uses all three).
+# what the job check reads (the self-test uses all three). The detection
+# (auto) takes Slurm when squeue is on PATH, else Grid Engine when qstat is.
+# A qstat that is not Grid Engine, such as that of PBS or Torque, does not
+# print Grid Engine's job list, so while any job is listed, every clean,
+# merged worktree is kept, with a note that names GIT_CLEANUP_SCHEDULER=none,
+# which turns the check off. With no jobs, it prints nothing, which passes as
+# an empty list.
 #
 # Leftover directories: directories directly under
 # <main worktree>/.claude/worktrees/ that git does not list as worktrees, such
 # as what a failed `git worktree remove` leaves. Each is listed as DELETE when
 # nothing would be lost, else KEEP with up to 5 files git does not hold.
-# Nothing is lost when every file outside __pycache__/ has content that is a
-# blob in the repository, or is identical to the same path in the main checkout
-# (such as .env.local), every symlink matches the same path in the main checkout
-# (such as _data) or is a tracked symlink, and a top-level .git file only points
-# to a git dir. Any other entry, or a failed or short hash-object or cat-file
-# run, keeps the directory. The in-use checks above apply, with "changed
+# Nothing is lost when every file outside __pycache__/ has content that git
+# holds, or is identical to the same path in the main checkout (such as
+# .env.local), every symlink matches the same path in the main checkout (such
+# as _data) or is a tracked symlink, and a top-level .git file only points to a
+# git dir. git holds a content when it is a blob in the history of a ref or of
+# a worktree's HEAD; a blob only `git add` wrote does not count, nor does the
+# index of any worktree, an older stash, or a reflog.
+# Any other entry, or a failed or short hash-object, cat-file or rev-list run,
+# keeps the directory. The in-use checks above apply, with "changed
 # recently" meaning any file in it. --execute checks registration and content
 # again right before it deletes each leftover. When `git worktree remove` fails after
 # git has unregistered the worktree, the same check runs on what is left and,
@@ -147,7 +156,7 @@ contains_line() { grep -qxF -- "$2" <<<"$1"; }
 # and a job list identical to the previous one is not read again, unless a
 # job on it was said to have ended (job_list_ended=1): that job is asked
 # about again, in case the answer was wrong.
-sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why=""
+sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why="" job_fail_hint="" job_not_sge=0
 job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0 job_list_prev="" job_list_ok=0 job_list_ended=0
 recent_minutes=60
 # Processes: proc_state is ok, none (no /proc, as on macOS) or failed.
@@ -183,16 +192,20 @@ cat_small() {
     fi
 }
 
+# Print the first line that is not blank of file $1, or of standard input
+# without $1; nothing when there is none.
+first_line() { grep -m 1 '[^[:space:]]' "$@" 2>/dev/null || true; }
+
 # Mark the job list as unreadable, with the reason $1, so that no worktree is
-# deleted blind.
-jobs_failed() { job_query_failed=1 job_fail_why="$1" job_list_ok=0; }
+# deleted blind. job_fail_hint says what to do about it on a KEEP line.
+jobs_failed() { job_query_failed=1 job_fail_why="$1" job_fail_hint="rerun when it works" job_list_ok=0; }
 
 # Read the job list again, and the details of any job not seen before. When
 # the list is the same as last time, nothing else is read. On a failed or
 # unexpected answer, set job_query_failed (with job_fail_why).
 refresh_jobs() {
-    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups tot seen_arr ended=0 err="$job_cache/sched.err"
-    job_query_failed=0 job_fail_why=""
+    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups tot seen_arr why ended=0 err="$job_cache/sched.err"
+    job_query_failed=0 job_fail_why="" job_fail_hint="" job_not_sge=0
     case "$sched" in
         slurm)
             # One call for every job: %A the job id (an array task's own id),
@@ -291,15 +304,19 @@ refresh_jobs() {
             done <<<"$groups" ;;
         sge)
             if ! ids="$(qstat -u "$sched_user" 2>"$err")"; then
-                jobs_failed "qstat failed: $(head -n 1 "$err")"; return 0
+                jobs_failed "qstat failed: $(first_line "$err")"; return 0
             fi
             # With jobs, Grid Engine's list starts with a job-ID header line.
             # Anything else, such as the usage line of a site's qstat wrapper
-            # that is not Grid Engine, is not a job list.
+            # or the "Job ID" list of PBS or Torque (whose first line is
+            # blank), is not a Grid Engine job list. Rerunning will not help
+            # there, so the note names the setting that turns the check off.
             if [ -n "$ids" ]; then
                 case "$(head -n 1 <<<"$ids")" in
                     *job-ID*) ;;
-                    *) jobs_failed "qstat -u printed something that is not a job list: $(head -n 1 <<<"$ids")"; return 0 ;;
+                    *) jobs_failed "qstat -u printed something that is not a Grid Engine job list: $(first_line <<<"$ids")"
+                       job_fail_hint="set GIT_CLEANUP_SCHEDULER=none if this qstat is not Grid Engine" job_not_sge=1
+                       return 0 ;;
                 esac
             fi
             raw="$ids"
@@ -322,11 +339,23 @@ refresh_jobs() {
                 debug "reading the job text of $id"
                 # cwd:, script_file: and the script file.
                 if ! qstat -j "$id" > "$f.tmp" 2>"$err"; then
-                    rm -f "$f.tmp"
                     # A job that ended since `qstat -u` is no longer in use.
                     # It is not cached, so the next check asks about it again.
-                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then ended=1; continue; fi
-                    jobs_failed "qstat -j $id failed: $(head -n 1 "$err")"; return 0
+                    # Grid Engine versions differ in which stream they say so
+                    # on. Standard error is searched first; standard output
+                    # only when standard error is empty, and only for a line
+                    # that starts "Following jobs do not exist", so that job
+                    # text printed before an error cannot pass for it. The
+                    # reason for any other failure falls back to standard
+                    # output.
+                    if grep -qi 'do not exist' "$err" 2>/dev/null \
+                        || { [ ! -s "$err" ] && grep -qi '^Following jobs do not exist' "$f.tmp" 2>/dev/null; }; then
+                        rm -f "$f.tmp"; ended=1; continue
+                    fi
+                    why="$(first_line "$err")"
+                    [ -n "$why" ] || why="$(first_line "$f.tmp")"
+                    rm -f "$f.tmp"
+                    jobs_failed "qstat -j $id failed: $why"; return 0
                 fi
                 cmd="$(awk -F': *' '$1 == "script_file" { print $2; exit }' "$f.tmp")"
                 case "$cmd" in
@@ -405,6 +434,14 @@ resolve_path() {
     printf '%s%s\n' "${d%/}" "$tail"
 }
 
+# Print the physical form of path $1 (resolve_path), for comparing worktree
+# paths. The one fallback: $1 as given, when it is not absolute or cannot be
+# resolved (a directory on the way that cannot be entered, say).
+phys_path() {
+    case "$1" in /*) resolve_path "$1" && return 0 ;; esac
+    printf '%s\n' "$1"
+}
+
 # Print the paths a job runs from, one per line, from its text $1: Slurm's
 # WorkDir= and Command=, Grid Engine's cwd: and script_file:, and the script's
 # `#SBATCH --chdir` (or -D) and `#$ -wd` lines.
@@ -443,7 +480,7 @@ cache_job_dirs() {
 job_using() {
     local id phys tok r hits nr line rc=0
     [ -n "$job_ids" ] || return 1
-    phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
+    phys="$(phys_path "$1")"
     # The first line whose path is the worktree or under it, or an "x" line.
     # The path comes in through the environment: awk -v would expand
     # backslashes in it.
@@ -545,8 +582,12 @@ refresh_procs() {
 proc_using() {
     local phys pid cwd cmd line rc=0
     [ "$proc_state" = ok ] || return 1
-    phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
-    while IFS=$'\t' read -r pid cwd cmd; do
+    phys="$(phys_path "$1")"
+    while IFS= read -r line; do
+        # Split by hand: read with IFS=tab would merge an empty cwd field,
+        # and the command line would take its place.
+        pid="${line%%$'\t'*}" cwd="${line#*$'\t'}"
+        cmd="${cwd#*$'\t'}" cwd="${cwd%%$'\t'*}"
         [ -n "$cwd" ] || continue
         case "$cwd" in
             "$phys"|"$phys"/*|"$1"|"$1"/*) echo "$pid (${cmd%% *}, working directory)"; return 0 ;;
@@ -598,7 +639,7 @@ recent_age() {
 in_use_reason() {
     local why age
     if [ "$job_query_failed" = 1 ]; then
-        echo "could not list your batch jobs ($job_fail_why); rerun when it works"
+        echo "could not list your batch jobs ($job_fail_why); $job_fail_hint"
     elif [ "$proc_state" = failed ]; then
         echo "could not list your processes ($proc_fail_why)"
     elif why="$(job_using "$1")"; then
@@ -619,33 +660,36 @@ in_use_reason() {
 
 # Print the physical path of every registered worktree, one per line.
 registered_paths() {
-    local list line p
+    local list line
     list="$(git worktree list --porcelain)" || return 1
     while IFS= read -r line; do
         case "$line" in
-            "worktree "*)
-                p="${line#worktree }"
-                (cd "$p" 2>/dev/null && pwd -P) || echo "$p" ;;
+            "worktree "*) phys_path "${line#worktree }" ;;
         esac
     done <<<"$list"
 }
 
 # Check whether deleting directory $1 would lose anything. Return 0 when
 # nothing would be lost: every entry outside __pycache__/ directories is
-#   - a regular file whose content is a blob in this repository's object store
-#     (git hash-object, then git cat-file --batch-check, one process each), or
+#   - a regular file whose content is a blob git holds: one in this
+#     repository's object store (git hash-object, then git cat-file
+#     --batch-check, one process each) that is in the history of a ref or of
+#     a worktree's HEAD (see lo_unheld), or
 #   - a regular file or symlink identical to the one at the same relative path
 #     in the main worktree ($main_wt), such as the .env.local and _data link
 #     that make worktree-setup puts in a worktree, or
-#   - a symlink whose target text is a blob in the object store (a tracked
-#     symlink), or
+#   - a symlink whose target text is a blob git holds (a tracked symlink), or
 #   - a .git file at the top that only points to a git dir ("gitdir: ...").
 # Anything else, including fifos, sockets and devices, is something git lacks.
+# A blob that is only in the object store, such as what `git add` wrote, is
+# not held: once the worktree's index is gone, nothing refers to it, and gc
+# prunes it. Indexes do not count even while their worktree is registered, as
+# an index is as short-lived as a reflog.
 # Return 1 to keep the directory, with lo_reason set and up to 5 entries git
-# lacks in lo_examples. The check fails closed: if find, hash-object or cat-file
-# fails, or prints a different number of lines than there are files, or a file
-# name contains a newline, the directory is kept with the error as lo_reason.
-# On 0, lo_summary describes what was checked.
+# lacks in lo_examples. The check fails closed: if find, hash-object, cat-file
+# or rev-list fails, or prints a different number of lines than there are
+# files, or a file name contains a newline, the directory is kept with the
+# error as lo_reason. On 0, lo_summary describes what was checked.
 lo_reason="" lo_examples="" lo_summary=""
 leftover_check() {
     local w rc=0
@@ -664,12 +708,96 @@ leftover_check() {
     return "$rc"
 }
 
+# ---- blobs git holds ----
+# A blob is held when it is in the history of a ref or of a worktree's HEAD:
+# a tree of a commit reachable from a ref under refs/ (tags and refs/stash,
+# the latest stash, included) or from the HEAD of any worktree refers to it
+# (git rev-list --all, which covers other worktrees' HEADs since git 2.15).
+# Indexes, older stashes and other reflog entries do not count, as they are
+# short-lived.
+#
+# Listing those objects walks the history, so the lists are made once and
+# kept for the run in the directory held_dir (the job cache): held.tips, the
+# trees and blobs in the trees at the tips (--no-walk), and held.all, those
+# of the whole history, made only when a blob is not in held.tips. They are
+# made again when the refs or a worktree's HEAD change, as --execute does
+# between its checks: held_fp holds what `git for-each-ref` and
+# `git rev-list --no-walk --all` printed when they were made.
+held_fp=""
+
+# Make held.$1 (tips or all) in directory $2 for the refs as they are now.
+# Return 1 with lo_reason set when git fails.
+held_make() {
+    local f="$2/held.$1" opt="" what="the trees at the tips"
+    [ -f "$f" ] && return 0
+    if [ "$1" = tips ]; then opt=--no-walk; else what="the whole history"; fi
+    debug "listing the objects in $what"
+    # Lines with a path are trees and blobs; commits have none.
+    # shellcheck disable=SC2086  # $opt is one word, or none
+    if ! git rev-list --objects $opt --all 2> "$2/held.err" \
+        | LC_ALL=C awk '{ i = index($0, " "); if (i) print substr($0, 1, i - 1) }' > "$f"; then
+        rm -f "$f"
+        lo_reason="the content check failed: git rev-list: $(head -n 1 "$2/held.err"); review by hand"
+        return 1
+    fi
+}
+
+# Print the "<blob>\t<path>" lines of file $1 whose blob held.$2 in directory
+# $3 does not list. awk keeps only the blobs asked about in memory, and reads
+# the whole list, so rev-list's output never meets a closed pipe.
+held_filter() {
+    LC_ALL=C awk '
+        NR == FNR {
+            t = index($0, "\t"); h[NR] = substr($0, 1, t - 1); l[NR] = $0
+            want[h[NR]] = 1; n = NR; next
+        }
+        $0 in want { got[$0] = 1 }
+        END { for (i = 1; i <= n; i++) if (!(h[i] in got)) print l[i] }
+    ' "$1" "$3/held.$2"
+}
+
+# Print the path of each "<blob>\t<path>" line of file $1 (not empty) whose
+# blob is not held. $2 is a scratch directory. Return 1 with lo_reason set
+# when git fails.
+lo_unheld() {
+    local w="$2" d="${job_cache:-}" fp
+    # Without the job cache (not in a run), nothing is kept between calls.
+    if [ -z "$d" ] || [ ! -d "$d" ]; then d="$w" held_fp=""; fi
+    if ! fp="$( { git for-each-ref --format='%(objectname) %(refname)' && git rev-list --no-walk --all; } 2> "$w/err")"; then
+        lo_reason="the content check failed: could not read the refs: $(head -n 1 "$w/err"); review by hand"
+        return 1
+    fi
+    if [ "$fp" != "$held_fp" ]; then
+        if [ -n "$held_fp" ]; then debug "refs changed; the lists of objects git holds are made again"; fi
+        rm -f "$d/held.tips" "$d/held.all"
+        held_fp="$fp"
+    fi
+    if [ ! -f "$d/held.all" ]; then
+        held_make tips "$d" || { held_fp=""; return 1; }
+        held_filter "$1" tips "$d" > "$w/unheld" || return 1
+        [ -s "$w/unheld" ] || return 0
+        held_make all "$d" || { held_fp=""; return 1; }
+        held_filter "$w/unheld" all "$d" > "$w/unheld.all" || return 1
+    else
+        held_filter "$1" all "$d" > "$w/unheld.all" || return 1
+    fi
+    cut -f 2- "$w/unheld.all"
+}
+
 # leftover_check for directory $1, with scratch files in directory $2.
 leftover_check_in() {
-    local d="$1" w="$2" n n_nul n_hash n_check n_lack=0 rel f t
+    local d="$1" w="$2" n n_nul n_hash n_check n_lack=0 rel f t h
     lack() {  # lack <relative path> [note]
         n_lack=$((n_lack + 1))
         if [ "$n_lack" -le 5 ]; then lo_examples="$lo_examples"$'\n'"$1${2:+ ($2)}"; fi
+    }
+    # A regular file git does not hold is still safe to lose when it is the
+    # top .git pointer or a copy of the main checkout's file at that path.
+    lack_file() {  # lack_file <path> [note]
+        rel="${1#"$d"/}"
+        if [ "$rel" = .git ] && [ "$(head -c 8 "$1" 2>/dev/null)" = "gitdir: " ]; then return 0; fi
+        if [ -f "$main_wt/$rel" ] && [ ! -L "$main_wt/$rel" ] && cmp -s "$1" "$main_wt/$rel"; then return 0; fi
+        lack "$rel" "${2:-}"
     }
     # Regular files outside __pycache__, NUL-separated so that a newline in a
     # name shows as a count mismatch rather than as two paths.
@@ -707,31 +835,53 @@ leftover_check_in() {
             lo_reason="the content check failed: git cat-file checked $n_check of $n hash(es); review by hand"
             return 1
         fi
-        # A file is held when cat-file answers "<its hash> blob"; anything
-        # else, including a line out of step, counts as missing.
+        # A file whose blob cat-file finds ("<its hash> blob") goes on to the
+        # reachability check; anything else, including a line out of step,
+        # is missing.
+        # One awk writes both lists; the file names come in through the
+        # environment, as awk -v would expand backslashes in them.
+        : > "$w/missing"; : > "$w/present"
         if ! paste -d '\t' "$w/hashes" "$w/checked" "$w/files" \
-            | awk -F '\t' '$2 != $1 " blob" { sub(/^[^\t]*\t[^\t]*\t/, ""); print }' > "$w/missing"; then
+            | M="$w/missing" P="$w/present" awk -F '\t' '
+                {
+                    h = $1; held = ($2 == $1 " blob"); sub(/^[^\t]*\t[^\t]*\t/, "")
+                    if (held) print h "\t" $0 > ENVIRON["P"]; else print > ENVIRON["M"]
+                }'; then
             lo_reason="the content check failed: could not compare the hashes; review by hand"
             return 1
         fi
-        while IFS= read -r f; do
-            rel="${f#"$d"/}"
-            if [ "$rel" = .git ] && [ "$(head -c 8 "$f" 2>/dev/null)" = "gitdir: " ]; then continue; fi
-            if [ -f "$main_wt/$rel" ] && [ ! -L "$main_wt/$rel" ] && cmp -s "$f" "$main_wt/$rel"; then continue; fi
-            lack "$rel"
-        done < "$w/missing"
+        while IFS= read -r f; do lack_file "$f"; done < "$w/missing"
+    else
+        : > "$w/present"
     fi
     while IFS= read -r f; do
         rel="${f#"$d"/}"
         if [ -L "$f" ]; then
             t="$(readlink "$f")" || { lack "$rel" "symlink"; continue; }
             if [ -L "$main_wt/$rel" ] && [ "$(readlink "$main_wt/$rel")" = "$t" ]; then continue; fi
-            if git cat-file -e "$(printf '%s' "$t" | git hash-object --stdin)^{blob}" 2>/dev/null; then continue; fi
+            if h="$(printf '%s' "$t" | git hash-object --stdin)" && git cat-file -e "$h^{blob}" 2>/dev/null; then
+                printf '%s\t%s\n' "$h" "$f" >> "$w/present"
+                continue
+            fi
             lack "$rel" "symlink"
         else
             lack "$rel" "not a regular file or symlink"
         fi
     done < "$w/other"
+    # Blobs in the object store that nothing reachable refers to.
+    if [ -s "$w/present" ]; then
+        if ! lo_unheld "$w/present" "$w" > "$w/unheld.paths"; then
+            [ -n "$lo_reason" ] || lo_reason="the content check failed: could not check which blobs git holds; review by hand"
+            return 1
+        fi
+        while IFS= read -r f; do
+            if [ -L "$f" ]; then
+                lack "${f#"$d"/}" "symlink, in no ref's history"
+            else
+                lack_file "$f" "in no ref's history"
+            fi
+        done < "$w/unheld.paths"
+    fi
     if [ "$n_lack" -gt 0 ]; then
         lo_reason="$n_lack file(s) git does not hold, for example:"
         return 1
@@ -801,6 +951,10 @@ cleanup() {
         echo "  note: no batch scheduler command (squeue, or a Grid Engine qstat) found; worktrees were not checked for jobs using them."
     elif [ "$job_query_failed" = 1 ]; then
         echo "  note: listing your batch jobs failed ($job_fail_why); clean, merged worktrees are kept."
+        if [ "$job_not_sge" = 1 ]; then
+            echo "  note: this qstat does not look like Grid Engine. If the cluster runs another scheduler, such as PBS or Torque," \
+                 "set GIT_CLEANUP_SCHEDULER=none, which turns the batch-job check off (\"Git Housekeeping\" in docs/local-development.md)."
+        fi
     else
         line="  batch jobs: $job_tasks running or pending job(s) of $sched_user checked with $sched_cmd"
         if [ "$job_arrays" -gt 0 ]; then
@@ -889,7 +1043,7 @@ cleanup() {
     if [ -d "$lo_root" ]; then
         # -type d: a symlink here is not followed or listed.
         while IFS= read -r d; do
-            phys="$(cd "$d" 2>/dev/null && pwd -P)" || phys="$d"
+            phys="$(phys_path "$d")"
             if contains_line "$regs" "$phys"; then continue; fi
             lo_any=1
             reason="$(in_use_reason "$d" leftover)"
@@ -997,7 +1151,7 @@ cleanup() {
             elif ! regs="$(registered_paths)"; then
                 echo "  kept $p: 'git worktree list' failed, so it is not known whether git still has it" >&2
                 failed=1
-            elif contains_line "$regs" "$(cd "$p" && pwd -P)"; then
+            elif contains_line "$regs" "$(phys_path "$p")"; then
                 failed=1  # git kept the worktree; its error is above
             elif leftover_check "$p"; then
                 if remove_leftover "$p"; then
@@ -1031,7 +1185,7 @@ cleanup() {
                 failed=1
                 continue
             fi
-            if contains_line "$regs" "$(cd "$p" && pwd -P)"; then
+            if contains_line "$regs" "$(phys_path "$p")"; then
                 echo "kept leftover $p: it is now a registered worktree (checked again before deleting)"
                 continue
             fi
@@ -1343,7 +1497,39 @@ EOF
 
     echo "in use: qstat prints something that is not a job list:"
     out="$(PATH="$tmp/bin-wrap:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
-    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(qstat -u printed something that is not a job list: usage: qstat'
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(qstat -u printed something that is not a Grid Engine job list: usage: qstat'
+
+    # The process list as refresh_procs writes it, read by proc_using
+    # directly, so this runs without /proc too: process 42's working
+    # directory could not be read (an empty field) and its command line
+    # names wt-pfield; process 43 works in wt-pfield2.
+    echo "in use: process list with an empty working-directory field:"
+    mkdir -p "$tmp/procfields" "$tmp/wt-pfield" "$tmp/wt-pfield2"
+    printf '42\t\t%s/wt-pfield/run.sh --flag\n43\t%s/wt-pfield2\tsleep 60\n' "$tmp" "$tmp" > "$tmp/procfields/procs"
+    out="$(job_cache="$tmp/procfields"; proc_state=ok; proc_using "$tmp/wt-pfield")" || true
+    expect "an empty working directory does not take the command line's place" '^42 \(.*/wt-pfield/run\.sh, command line\)$'
+    out="$(job_cache="$tmp/procfields"; proc_state=ok; proc_using "$tmp/wt-pfield2")" || true
+    expect "a working directory is still found" '^43 \(sleep, working directory\)$'
+
+    # phys_path, which every worktree-path comparison uses: the physical
+    # path, or the path as given when it cannot be resolved.
+    echo "physical paths:"
+    out="$(phys_path "$tmp/link/work")" || true
+    if [ "$out" = "$(cd "$tmp/work" && pwd -P)" ]; then echo "  ok    a path through a symlink is resolved"
+    else echo "  FAIL  a path through a symlink is resolved (got: $out)"; fails=$((fails + 1)); fi
+    out="$(phys_path "$tmp/link/no-such-dir/x")" || true
+    if [ "$out" = "$(cd "$tmp" && pwd -P)/no-such-dir/x" ]; then echo "  ok    a missing path is resolved through its existing parent"
+    else echo "  FAIL  a missing path is resolved through its existing parent (got: $out)"; fails=$((fails + 1)); fi
+    out="$(phys_path "relative/dir")" || true
+    if [ "$out" = relative/dir ]; then echo "  ok    a relative path is given back as it is"
+    else echo "  FAIL  a relative path is given back as it is (got: $out)"; fails=$((fails + 1)); fi
+    if [ "$(id -u)" != 0 ]; then
+        mkdir -p "$tmp/noperm/sub" && chmod 000 "$tmp/noperm"
+        out="$(phys_path "$tmp/link/noperm/sub")" || true
+        chmod 755 "$tmp/noperm"
+        if [ "$out" = "$tmp/link/noperm/sub" ]; then echo "  ok    a path that cannot be resolved is given back as it is"
+        else echo "  FAIL  a path that cannot be resolved is given back as it is (got: $out)"; fails=$((fails + 1)); fi
+    fi
 
     echo "in use: processes:"
     if [ -r "/proc/$$/cmdline" ]; then
@@ -1585,12 +1771,88 @@ EOF
         if [ -d "$tmp/$w" ]; then echo "  FAIL  $w should be removed"; fails=$((fails + 1)); else echo "  ok    $w removed"; fi
     done
 
+    # bin-sge3: job 900 is listed, and `qstat -j 900` says on standard
+    # output, not standard error, that it does not exist. With
+    # STUB_QSTAT=fail, job 901 is listed too, and `qstat -j 901` fails with
+    # its message on standard output. With STUB_QSTAT=noise, only job 902 is
+    # listed, and `qstat -j 902` fails with an error on standard error after
+    # printing job text that contains "do not exist". bin-pbs: a PBS/Torque
+    # qstat, whose list starts with a blank line and has a "Job ID" header;
+    # with STUB_QSTAT=empty, it lists no jobs and prints nothing, as PBS
+    # does. wt-sge-out is a clean, merged worktree that no job uses.
+    (
+        set -e
+        git -C "$tmp/work" worktree add -q --detach "$tmp/wt-sge-out" main
+        mkdir -p "$tmp/bin-sge3" "$tmp/bin-pbs"
+        cat > "$tmp/bin-sge3/qstat" <<'EOF'
+#!/bin/sh
+if [ "$1" = -u ] && [ "${STUB_QSTAT:-}" = noise ]; then
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    902 0.5 c u r\n'
+elif [ "$1" = -u ]; then
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    900 0.5 a u r\n'
+    if [ "${STUB_QSTAT:-}" = fail ]; then printf '    901 0.5 b u r\n'; fi
+elif [ "$1" = -j ] && [ "$2" = 902 ]; then
+    printf 'job_number:  902\njob_name:  files that do not exist\n'
+    echo 'error: unable to contact qmaster' >&2
+    exit 1
+elif [ "$1" = -j ] && [ "$2" = 900 ]; then
+    printf 'Following jobs do not exist: \n900\n'
+    exit 1
+else
+    printf 'error: unable to contact qmaster\n'
+    exit 1
+fi
+EOF
+        cat > "$tmp/bin-pbs/qstat" <<'EOF'
+#!/bin/sh
+if [ "${STUB_QSTAT:-}" = empty ]; then exit 0; fi
+printf '\nJob ID                    Name             User            Time Use S Queue\n'
+printf '%s\n' '------------------------- ---------------- --------------- -------- - -----'
+printf '1234.server               job1             u               00:00:01 R batch\n'
+EOF
+        chmod +x "$tmp/bin-sge3/qstat" "$tmp/bin-pbs/qstat"
+        backdate "$tmp/wt-sge-out" "$tmp/work/.git/worktrees/wt-sge-out"
+    ) || { echo "FAIL: could not build the qstat output fixture"; return 1; }
+
+    echo "in use: stub Grid Engine, qstat -j reports an ended job on standard output:"
+    out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "the job counts as ended" 'batch jobs: 0 running or pending job\(s\) of .* checked with qstat'
+    expect "its worktree is deleted" 'DELETE  .*/wt-sge-out  \[\(detached\)\] clean, all commits in origin/main$'
+    out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=fail bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "a failing qstat -j is reported with its standard output" 'note: listing your batch jobs failed \(qstat -j 901 failed: error: unable to contact qmaster\)'
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-sge-out  .*could not list your batch jobs'
+    out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=noise bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "job text on standard output that says \"do not exist\" does not make a failed job count as ended" 'note: listing your batch jobs failed \(qstat -j 902 failed: error: unable to contact qmaster\)'
+
+    echo "in use: a qstat that is not Grid Engine (PBS/Torque output):"
+    out="$(PATH="$tmp/bin-pbs:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "the reason is the first line that is not blank" 'note: listing your batch jobs failed \(qstat -u printed something that is not a Grid Engine job list: Job ID '
+    expect "the note says qstat does not look like Grid Engine and names GIT_CLEANUP_SCHEDULER=none" '^  note: this qstat does not look like Grid Engine\. .*set GIT_CLEANUP_SCHEDULER=none'
+    expect "clean, merged worktrees are kept, pointing at the setting" 'KEEP    .*/wt-sge-out  .*could not list your batch jobs \(.*\); set GIT_CLEANUP_SCHEDULER=none if this qstat is not Grid Engine$'
+    if grep -qE 'wt-sge-out .*rerun when it works' <<<"$out"; then
+        echo "  FAIL  the KEEP line still says to rerun"; fails=$((fails + 1))
+    else
+        echo "  ok    the KEEP line does not say to rerun"
+    fi
+    out="$(PATH="$tmp/bin-pbs:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=empty bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "with no jobs, its empty list passes as an empty Grid Engine list" 'batch jobs: 0 running or pending job\(s\) of .* checked with qstat'
+    expect "and its worktree is deleted" 'DELETE  .*/wt-sge-out  \[\(detached\)\] clean, all commits in origin/main$'
+    if grep -q 'does not look like Grid Engine' <<<"$out"; then
+        echo "  FAIL  the note appears with no jobs"; fails=$((fails + 1))
+    else
+        echo "  ok    no note with no jobs"
+    fi
+
     # A stub git in front of the real one. For a worktree named wt-fail-*,
     # `git worktree remove` unregisters and deletes it, puts its files and a
     # __pycache__ back, and fails with "Directory not empty", as a removal can
     # on some network file systems; in wt-fail-new it also leaves a file git
-    # does not have. With STUB_GIT_HASH=short, `git hash-object --stdin-paths`
-    # drops its last line, as a file vanishing during the check would.
+    # does not have, and in wt-fail-staged a file whose content is a blob in
+    # the object store that nothing refers to, as `git add` leaves once the
+    # worktree's index is gone. With STUB_GIT_HASH=short, `git hash-object
+    # --stdin-paths` drops its last line, as a file vanishing during the
+    # check would; with STUB_GIT_REVLIST=fail, `git rev-list --objects`
+    # fails, and with STUB_GIT_REVLIST=refs, `git rev-list --no-walk`.
     (
         set -e
         mkdir -p "$tmp/bin-git"
@@ -1604,9 +1866,20 @@ case "$1 $2 ${3##*/}" in
         mv "$p.stub-copy" "$p"
         mkdir -p "$p/pkg/__pycache__" && echo x > "$p/pkg/__pycache__/m.pyc"
         if [ "${p##*/}" = wt-fail-new ]; then echo new > "$p/appeared.txt"; fi
+        if [ "${p##*/}" = wt-fail-staged ]; then
+            echo 'staged, never committed' > "$p/a.txt" && "$real" hash-object -w "$p/a.txt" >/dev/null
+        fi
         echo "error: failed to delete '$p': Directory not empty" >&2
         exit 128 ;;
 esac
+if [ "$1 $2" = "rev-list --no-walk" ] && [ "${STUB_GIT_REVLIST:-}" = refs ]; then
+    echo "fatal: stub: cannot read the refs" >&2
+    exit 128
+fi
+if [ "$1 $2" = "rev-list --objects" ] && [ "${STUB_GIT_REVLIST:-}" = fail ]; then
+    echo "fatal: stub: rev-list failed" >&2
+    exit 128
+fi
 if [ "$1 $2" = "hash-object --stdin-paths" ] && [ "${STUB_GIT_HASH:-}" = short ]; then
     "$real" "$@" | sed '$d'
     exit 0
@@ -1617,14 +1890,19 @@ EOF
         chmod +x "$tmp/bin-git/git"
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-ok" main
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-new" main
+        git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-staged" main
         mkdir "$tmp/work/.claude/worktrees/lo-short"
         cp "$tmp/work/a.txt" "$tmp/work/b.txt" "$tmp/work/.claude/worktrees/lo-short/"
     ) || { echo "FAIL: could not build the stub git fixture"; return 1; }
     backdate "$tmp"
 
-    echo "leftover check fails closed (hash-object prints too few lines):"
+    echo "leftover check fails closed (hash-object prints too few lines, rev-list fails):"
     out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_HASH=short bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "a short hash list keeps the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: git hash-object printed 1 hash\(es\) for 2 file\(s\)'
+    out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_REVLIST=fail bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "a failing rev-list keeps the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: git rev-list: fatal: stub: rev-list failed'
+    out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_REVLIST=refs bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "refs that cannot be read keep the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: could not read the refs: fatal: stub: cannot read the refs'
     out="$(PATH="$tmp/bin-git:$PATH" bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "the same leftover is deleted when the check works" 'DELETE  .*/lo-short  not a registered worktree; nothing would be lost'
 
@@ -1634,12 +1912,123 @@ EOF
     expect "what git left is removed" '^removed leftover files in .*/wt-fail-ok \(all content in git\)$'
     expect "a leftover with a new file is kept" 'KEEP    .*/wt-fail-new  git unregistered it but left files; 1 file\(s\) git does not hold'
     expect "the new file is named" '^            appeared\.txt$'
+    expect "a leftover whose file is a blob nothing refers to is kept" 'KEEP    .*/wt-fail-staged  git unregistered it but left files; 1 file\(s\) git does not hold'
+    expect "the file is named as in no ref's history" "^            a\\.txt \\(in no ref's history\\)$"
     expect "the kept leftover counts as a failure" 'Some deletions failed'
     expect "listed leftover is removed" '^removed leftover .*/lo-short \(all content in git\)$'
     if [ -e "$tmp/wt-fail-ok" ]; then echo "  FAIL  wt-fail-ok should be removed"; fails=$((fails + 1)); else echo "  ok    wt-fail-ok removed"; fi
     if [ -f "$tmp/wt-fail-new/appeared.txt" ]; then echo "  ok    wt-fail-new kept"; else echo "  FAIL  wt-fail-new should be kept"; fails=$((fails + 1)); fi
+    if [ -f "$tmp/wt-fail-staged/a.txt" ]; then echo "  ok    wt-fail-staged kept"; else echo "  FAIL  wt-fail-staged should be kept"; fails=$((fails + 1)); fi
     if [ -e "$tmp/work/.claude/worktrees/lo-short" ]; then echo "  FAIL  lo-short should be removed"; fails=$((fails + 1)); else echo "  ok    lo-short removed"; fi
     if [ -f "$tmp/work/.claude/worktrees/lo-new/notes.txt" ]; then echo "  ok    lo-new survives every --execute"; else echo "  FAIL  lo-new should be kept"; fails=$((fails + 1)); fi
+
+    # A blob counts as held only when something reachable refers to it.
+    #   lo-staged: was a worktree on branch staged-wt whose a.txt was changed
+    #     and staged (git add) but never committed, then unregistered, so its
+    #     index is gone. The staged blob is still in the object store. It also
+    #     holds a symlink whose target text is a blob nothing refers to.
+    #   lo-hist: h.txt as it was in the parent of the commit tag hist-tag
+    #     points to: in history only, at no tip.
+    #   lo-idx: a file whose content is staged, not committed, in the
+    #     registered worktree wt-idx. An index is as short-lived as a reflog,
+    #     so it does not count.
+    #   lo-stash-new and lo-stash-old: a.txt as stashed in the latest stash
+    #     and in the one before it. refs/stash holds only the latest; the
+    #     older ones are in its reflog, which does not count.
+    (
+        set -e
+        cd "$tmp/work"
+        lo=.claude/worktrees
+        git worktree add -q -b staged-wt $lo/lo-staged main
+        echo 'staged, never committed' > $lo/lo-staged/a.txt
+        ln -s staged-link-target $lo/lo-staged/link
+        git -C $lo/lo-staged add a.txt link
+        rm -rf .git/worktrees/lo-staged
+        git worktree prune
+        b1="$(echo 'h v1' | git hash-object -w --stdin)"
+        b2="$(echo 'h v2' | git hash-object -w --stdin)"
+        c1="$(git commit-tree -p main -m h1 "$(printf '100644 blob %s\th.txt\n' "$b1" | git mktree)")"
+        git tag hist-tag "$(git commit-tree -p "$c1" -m h2 "$(printf '100644 blob %s\th.txt\n' "$b2" | git mktree)")"
+        mkdir $lo/lo-hist && echo 'h v1' > $lo/lo-hist/h.txt
+        git worktree add -q --detach "$tmp/wt-idx" main
+        echo 'staged in a registered worktree' > "$tmp/wt-idx/i.txt"
+        git -C "$tmp/wt-idx" add i.txt
+        mkdir $lo/lo-idx && cp "$tmp/wt-idx/i.txt" $lo/lo-idx/
+        git worktree add -q --detach "$tmp/wt-stash" main
+        echo 'stash one' > "$tmp/wt-stash/a.txt" && git -C "$tmp/wt-stash" stash -q
+        echo 'stash two' > "$tmp/wt-stash/a.txt" && git -C "$tmp/wt-stash" stash -q
+        git worktree remove "$tmp/wt-stash"
+        mkdir $lo/lo-stash-old $lo/lo-stash-new
+        echo 'stash one' > $lo/lo-stash-old/a.txt && echo 'stash two' > $lo/lo-stash-new/a.txt
+        backdate $lo/lo-staged $lo/lo-hist $lo/lo-idx $lo/lo-stash-old $lo/lo-stash-new
+    ) || { echo "FAIL: could not build the staged-content fixture"; return 1; }
+
+    # count_lines <description> <expected> <pattern>: $out has that many
+    # lines matching the pattern (grep -E).
+    count_lines() {
+        local got
+        got="$(grep -cE -- "$3" <<<"$out" || true)"
+        if [ "$got" = "$2" ]; then echo "  ok    $1"
+        else echo "  FAIL  $1 (expected $2 line(s) matching $3, got $got)"; fails=$((fails + 1)); fi
+    }
+
+    echo "leftover whose content is only staged:"
+    out="$(GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" 2>&1)"
+    count_lines "the history is walked once for every leftover" 1 '^debug: listing the objects in the whole history$'
+    expect "a leftover with a change only staged is kept" 'KEEP    .*/lo-staged  not a registered worktree; 2 file\(s\) git does not hold'
+    expect "the staged file is named" "^            a\\.txt \\(in no ref's history\\)$"
+    expect "the staged symlink is named" "^            link \\(symlink, in no ref's history\\)$"
+    expect "a leftover with content in history only is deleted" 'DELETE  .*/lo-hist  not a registered worktree; nothing would be lost \(1 file'
+    expect "a leftover with content only a registered index holds is kept" 'KEEP    .*/lo-idx  not a registered worktree; 1 file\(s\) git does not hold'
+    expect "its file is named" "^            i\\.txt \\(in no ref's history\\)$"
+    expect "a leftover with content in the latest stash is deleted" 'DELETE  .*/lo-stash-new  not a registered worktree; nothing would be lost \(1 file'
+    expect "a leftover with content only in an older stash is kept" 'KEEP    .*/lo-stash-old  not a registered worktree; 1 file\(s\) git does not hold'
+    out="$(GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    count_lines "with refs unchanged, the checks again before deleting walk no history" 1 '^debug: listing the objects in the whole history$'
+    if [ -f "$tmp/work/.claude/worktrees/lo-staged/a.txt" ]; then echo "  ok    lo-staged kept by --execute"; else echo "  FAIL  lo-staged should be kept"; fails=$((fails + 1)); fi
+    if [ -e "$tmp/work/.claude/worktrees/lo-hist" ]; then echo "  FAIL  lo-hist should be removed"; fails=$((fails + 1)); else echo "  ok    lo-hist removed"; fi
+    if [ -f "$tmp/work/.claude/worktrees/lo-idx/i.txt" ]; then echo "  ok    lo-idx kept by --execute"; else echo "  FAIL  lo-idx should be kept"; fails=$((fails + 1)); fi
+    if [ -f "$tmp/work/.claude/worktrees/lo-stash-old/a.txt" ]; then echo "  ok    lo-stash-old kept by --execute"; else echo "  FAIL  lo-stash-old should be kept"; fails=$((fails + 1)); fi
+    if [ -e "$tmp/work/.claude/worktrees/lo-stash-new" ]; then echo "  FAIL  lo-stash-new should be removed"; fails=$((fails + 1)); else echo "  ok    lo-stash-new removed"; fi
+
+    # The lists of objects git holds last the run only while the refs stay
+    # the same. lo-tagged holds t.txt as it was in the parent of the commit
+    # tag keep-tag points to. A stub git deletes keep-tag when --execute
+    # removes wt-drop-tag, which comes before the leftovers, so the check
+    # again before deleting lo-tagged must list the objects again and keep
+    # it.
+    (
+        set -e
+        cd "$tmp/work"
+        lo=.claude/worktrees
+        t1="$(echo 't v1' | git hash-object -w --stdin)"
+        t2="$(echo 't v2' | git hash-object -w --stdin)"
+        c1="$(git commit-tree -p main -m t1 "$(printf '100644 blob %s\tt.txt\n' "$t1" | git mktree)")"
+        git tag keep-tag "$(git commit-tree -p "$c1" -m t2 "$(printf '100644 blob %s\tt.txt\n' "$t2" | git mktree)")"
+        mkdir $lo/lo-tagged && echo 't v1' > $lo/lo-tagged/t.txt
+        git worktree add -q --detach "$tmp/wt-drop-tag" main
+        mkdir -p "$tmp/bin-git3"
+        {
+            printf '#!/bin/sh\nreal='\''%s'\''\n' "$(command -v git)"
+            cat <<'EOF'
+if [ "$1 $2 ${3##*/}" = "worktree remove wt-drop-tag" ]; then
+    "$real" worktree remove "$3" || exit 1
+    exec "$real" tag -d keep-tag >/dev/null
+fi
+exec "$real" "$@"
+EOF
+        } > "$tmp/bin-git3/git"
+        chmod +x "$tmp/bin-git3/git"
+        backdate $lo/lo-tagged "$tmp/wt-drop-tag" .git/worktrees/wt-drop-tag
+    ) || { echo "FAIL: could not build the changed-refs fixture"; return 1; }
+
+    echo "refs change between the listing and the check again before deleting (stub git, --execute):"
+    out="$(PATH="$tmp/bin-git3:$PATH" GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect "the leftover is listed for deletion while the tag holds its content" 'DELETE  .*/lo-tagged  not a registered worktree; nothing would be lost'
+    expect "the worktree whose removal deletes the tag is removed" 'removed worktree .*/wt-drop-tag$'
+    expect "the changed refs are noticed" '^debug: refs changed; the lists of objects git holds are made again$'
+    expect "the leftover is kept once the tag is gone" "kept leftover .*/lo-tagged: 1 file\\(s\\) git does not hold, for example: \\(checked again before deleting\\)"
+    if [ -f "$tmp/work/.claude/worktrees/lo-tagged/t.txt" ]; then echo "  ok    lo-tagged kept"; else echo "  FAIL  lo-tagged should be kept"; fails=$((fails + 1)); fi
 
     # A branch with far more unmerged commits than two pipe buffers (64 KiB
     # each) hold in `git cherry` output, built with git fast-import. A
