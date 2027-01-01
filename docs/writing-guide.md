@@ -154,7 +154,7 @@ If a placeholder requires a decision, document the question in `docs/project-spe
 
 ## Pull Request Descriptions
 
-A pull request description is hard to find once the pull request merges, so every major topic in it is also documented in a tracked file. Write the body as a map from each topic to the file that holds it. Before opening the pull request, check each substantive claim in the body against a tracked file, and when the documentation is missing, add it first. A record that concerns this change only, such as a departure from a rule that the person allowed once ("Departures From a Written Rule" in `docs/manager-agent.md`), needs no tracked home beyond the pull request.
+A pull request description is hard to find once the pull request merges, so every major topic in it is also documented in a tracked file. Write the body as a map from each topic to the file that holds it. Before opening the pull request, check each substantive claim in the body against a tracked file, and when the documentation is missing, add it first. A record that concerns this change only, such as a departure from a rule that the person allowed once, needs no tracked home beyond the pull request: it goes in the `Allowed departures:` line of the review record ("Merging Pull Requests" in `docs/manager-agent.md`).
 
 ## Check Before Publishing
 

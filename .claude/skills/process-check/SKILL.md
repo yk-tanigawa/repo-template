@@ -14,7 +14,7 @@ Canonical doc: `docs/manager-agent.md` ("Departures From a Written Rule"), which
 
 ## Steps
 
-1. Read the allowances already recorded for the pull request, in its description and in earlier review reports or comments, so that you do not report them again ("Departures From a Written Rule" in `docs/manager-agent.md`).
+1. Read the `Allowed departures:` line of each review record on the pull request. The findings leave out what those lines allow ("Merging Pull Requests" and "Departures From a Written Rule" in `docs/manager-agent.md`).
 2. Read these sections in full:
    - `docs/integrity.md` "Reporting What Was Done".
    - `docs/writing-guide.md` "Sentence and Paragraph Style", "Links and Paths", "References Involving a Private Repository", "Personal Information", and "Pull Request Descriptions".
@@ -22,7 +22,7 @@ Canonical doc: `docs/manager-agent.md` ("Departures From a Written Rule"), which
    - `docs/manager-agent.md` "Departures From a Written Rule", "Where Tasks Files and Handoffs Live", "File Names", "The Tasks File", and "What a Handoff Contains".
 3. For a draft in a file, run `make post-lint` on it first ("Posting From the Command Line" in `docs/issue-comments.md`). Then check the text against each section in turn.
 4. For each claim of work, find the evidence it names, such as a commit, a URL, or a command's output.
-5. When the text reports a `make` run for a pull request, run the same target at the pull request's head in a separate git worktree or a scratch clone, never in the main checkout ("Working in a Git Worktree" in `docs/local-development.md`), and compare the result. For `make test`, add `SSOT_MEMORY_DIR=` ("Agent memory" in `docs/agent-instructions.md`). For text with no pull request, skip this step and say so in the report.
+5. When the text reports a `make` run for a pull request, run the same target at the pull request's head in a separate git worktree or a scratch clone, never in the main checkout ("Working in a Git Worktree" in `docs/local-development.md`), and compare the result. For `make test`, add `SSOT_MEMORY_DIR=` ("Agent memory" in `docs/agent-instructions.md`). In the review before a merge, also run `make merge-check PR=<n>` ("Merging Pull Requests" in `docs/manager-agent.md`). For text with no pull request, skip this step and say so in the report.
 6. Change nothing in the text or the checkout under review, and post nothing. The findings go to whoever asked for the check.
 
 ## Report

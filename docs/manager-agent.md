@@ -126,7 +126,34 @@ The check catches unfinished work; review catches wrong work. Scale the review t
 - spot checks of claimed facts, quotes, and citations against their sources
 - an independent second review by a different agent, given the work and the docs but not the author's conclusions
 
+Whatever the depth, a pull request also needs a review record before it merges ("Merging Pull Requests").
+
 When a deliverable fails review, re-delegate it with a sharper prompt or escalate it to a more capable agent, and record which in the tasks file. Do not relay unverified work as done. Report it as unconfirmed, following "Reporting What Was Done" in `docs/integrity.md`.
+
+### Merging Pull Requests
+
+Every pull request carries a review record before it merges. The reviewer is someone other than the author: a person, or a fresh subagent given the work and the docs but not the author's conclusions. How deep the review goes still scales with the risk, as "Review in Proportion to the Risk" describes.
+
+**The review record.** The manager posts it from the reviewer's report as a new comment on the pull request, following "Outward-Facing Actions". The verdict is the reviewer's: the manager copies it from the report and never writes a verdict of its own. After the agent line ("Comments Written With an Agent" in `docs/issue-comments.md`), it reads:
+
+```text
+Independent review: <who>, verdict <merge or fix first>, at <head sha>; <summary>
+<test targets>: passed at <head sha>; <result, such as the counts of passed and skipped>
+Allowed departures: <rule's section>: <departure>; <the person's decision>
+```
+
+- `<who>` names the reviewer by capability or skill, such as "a separate agent, most capable model", or the person who reviewed.
+- The verdict is one word or phrase, `merge` or `fix first`. After `fix first`, the author fixes the findings, the reviewer checks the new head, and the manager posts a new record.
+- The sha is the head commit reviewed, at least 7 characters.
+- The test line names each target that ran at the head, such as `make test, make pytest-all: passed at 1a2b3c4; ...`. The full run, `make pytest-all`, runs before a merge ("Keeping the Test Suite Fast" in `docs/testing-guide.md`).
+- The `Allowed departures:` line is the one place where a one-off allowance for this pull request is recorded ("Departures From a Written Rule"). Leave it out when there is none.
+- The record reports a review, not progress on an issue, so it has no status word. Each record is a new comment, and the latest one gives the verdict and the sha. An allowance in an earlier record's `Allowed departures:` line still stands when a later record leaves the line out.
+
+**Before merging, run `make merge-check PR=<n>`.** It reports the pull request not ready unless the latest record says verdict merge at the current head, the branch contains the current head of its base branch, and its base is not another pull request's branch. So a stacked pull request is ready only after the one below it merges and it is retargeted. Its row in "Underlying Commands" in `docs/local-development.md` lists which comments count and how it reads them. The check confirms that a record exists and names the head. It does not prove who reviewed, because the author's and the reviewer's comments often come from the same account, and it does not read the test line or the `Allowed departures:` line. `ALLOW_BEHIND=1` accepts a branch behind its base. Its expected use is the stack case in "Merge order"; otherwise use it rarely. Either way, say in the pull request which commits of the base it lacks and why they cannot affect it. When the pull request is ready, merge with the command the check prints, `gh pr merge <n> --merge --match-head-commit <sha>`. It makes a merge commit, as this template's history does, and it names the head the check approved, so a push after the check makes the merge fail. A project that squashes or rebases changes `--merge` in `scripts/check_merge_ready.py`.
+
+**After a rebase.** A rebase makes a new head, so the record needs renewing. Keep the earlier review only when `git range-diff <old base>..<old head> <new base>..<new head>` shows every commit unchanged and the test targets, `make pytest-all` among them, pass at the new head. The review judged the pull request's own changes, which the range-diff shows are the same, and the tests check how they combine with the new base. The manager then posts a record at the new head that cites the earlier one, such as `Independent review: <who>, verdict merge, at <new sha>; rebase of the review at <old sha>, range-diff unchanged`. When a commit changed, as when a conflict was resolved, the changed commits go back to the reviewer. When the last verdict was `fix first`, the reviewer confirms the fixes first, whatever the range-diff shows.
+
+**Merge order.** Merge parallel pull requests one at a time. Each merge moves the base of the rest, so rebase the next one only when its turn comes, then renew its record and run `make merge-check`. For a stack, where a pull request's base is another pull request's branch, merge from the bottom up. After the bottom one merges, retarget the next one's base to the branch it merged into, if GitHub has not already done so (`gh pr edit <n> --base <branch>`), rebase it onto that branch, and repeat. When the pull request below merged with a merge commit and its base has no other new commits, the next one may instead merge without a rebase: its head and review record stand, and `make merge-check PR=<n> ALLOW_BEHIND=1` is the expected use, with the pull request naming the merge commit as the only commit it lacks.
 
 ### Departures From a Written Rule
 
@@ -134,7 +161,7 @@ A written rule is an instruction in `AGENTS.md` or in a doc it routes to that is
 
 A departure from a written rule is not a judgment call for the manager or a subagent, however small or easy to reverse it is. The author can bring the work into line with the rule, which needs no decision. Otherwise the departure waits for the person, who decides one of two ways:
 
-- **Allow it once,** for this change or this text only. The allowance is recorded in the pull request description and in the report or comment that records the review, with the rule's section, the departure, and the person's decision, so that a later review of the same pull request does not report it again.
+- **Allow it once,** for this change or this text only. The allowance is recorded in the `Allowed departures:` line of the review record ("Merging Pull Requests"), with the rule's section, the departure, and the person's decision, so that a later review of the same pull request does not report it again.
 - **Change the rule.** A lasting allowance is a change to the rule: the exception or the new wording goes into the rule's own doc section, in the same pull request or in one that merges first, following "One Source for Each Instruction" in `docs/agent-instructions.md`.
 
 Until then, the departure blocks the merge of a change that carries it. Text that never merges, such as an issue or pull request comment, a tasks file, or a handoff, is fixed before it is posted or relied on, or edited in place once posted ("Editing a Comment From the Command Line" in `docs/issue-comments.md`). A departure in such text that the author wants to keep goes to the person before the text is posted.
@@ -143,7 +170,7 @@ A subagent whose task would need a departure stops and reports it to the manager
 
 Every review in the list in "Review in Proportion to the Risk", from the manager's review of a sample to an independent second review, marks each departure as such, separate from findings on taste, and names the doc section of the rule it breaks. Taste covers what no written rule settles: a preference or a default as described above, or a choice between two clear wordings. Before reporting, the reviewer reads the allowances already recorded for the pull request and does not report those again. In the terms of "Review Findings" in `docs/issue-comments.md`, a departure that the change or text introduces is required, never FYI only. A departure already present in text the change did not touch is FYI only and does not block. The manager does not relay work with an open departure as done: it sends the work back to be fixed, or asks the person to decide, with the rule, the departure, and its recommendation.
 
-The `process-check` skill (`.claude/skills/process-check/SKILL.md`) gives the order of such a review for process text. Run it before posting a pull request description or an issue or pull request comment, and again as part of the review before a merge. It can also check a tasks file or a handoff. The skill is a checklist that someone runs at these points; nothing runs it automatically. Departures from the same rule that keep reaching review point to a rule with no enforcer ("When to Automate" in `docs/automation-guide.md`).
+The `process-check` skill (`.claude/skills/process-check/SKILL.md`) gives the order of such a review for process text. Run it before posting a pull request description or an issue or pull request comment, and again as part of the review before a merge ("Merging Pull Requests"). It can also check a tasks file or a handoff. The skill is a checklist that someone runs at these points; nothing runs it automatically. Departures from the same rule that keep reaching review point to a rule with no enforcer ("When to Automate" in `docs/automation-guide.md`).
 
 ### Outward-Facing Actions
 
