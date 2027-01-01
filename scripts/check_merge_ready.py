@@ -45,7 +45,7 @@ It reports the pull request not ready unless:
   reported. Quoted ("> ") lines, fenced and indented code, and HTML
   comments are skipped. HTML comments follow CommonMark 0.31: a line that
   starts with "<!--" opens a block that runs to the line with "-->" (or
-  the end of the post); elsewhere "<!-->" and "<!--->" are whole comments,
+  the end of the post), and the text after that "-->" shows; elsewhere "<!-->" and "<!--->" are whole comments,
   and "<!--" hides text only when a "-->" follows before the next blank
   line. A "<!--" inside a code span on the same line opens nothing. The
   check confirms that a record exists and names the head; it cannot tell
@@ -58,8 +58,11 @@ It reports the pull request not ready unless:
   with the status and the sha before the first ";", the same leading
   markers and sha forms as a record, and the same skipped lines. Its
   targets start with "make ", so "Range-diff: passed at <sha>" is not a
-  test line. Under a record in a list item, it may be indented by up to
-  three spaces more than the item's marker and the spaces after it. Any
+  test line. Under a record in a list item, while the item lasts, it may
+  be indented by up to three spaces more than the item's marker and the
+  spaces after it. The item ends at a line indented less than that which
+  follows a blank line, or is a fence, an HTML block, a list item, a
+  quote, or a heading. Any
   other status, such as "failed", does not count ("passed" in any case
   does). One test line that says passed at the head is enough when there
   are several. The targets and the text after the sha, such as known
@@ -110,7 +113,7 @@ SHA = r"\[?`?([0-9a-fA-F]{7,40})`?\]?(?:\([^)\s]*\))?"
 AT_SHA = re.compile(r"\bat\s+" + SHA + r"(?![0-9A-Za-z])")
 # One verdict, then "," or the end of the field: "verdict merge|fix first" is malformed.
 VERDICT = re.compile(r"\bverdict:?\s+[*_`]*(merge|fix first)[*_`]*\s*(?:,|$)", re.IGNORECASE)
-# A test line: "<test targets>: <status> at <sha>", all before the first ";".
+# A test line: "make <targets>: <status> at <sha>", all before the first ";".
 # The targets are make targets, so they start with "make " (after emphasis or
 # code markers) and hold no ":" or ";"; the status is whatever stands between
 # the ":" and "at <sha>", and only "passed" counts.
@@ -159,7 +162,9 @@ def visible_lines(text):
     comments, and "<!--" opens an inline comment only when a "-->" follows in the same
     paragraph. A "<!--" in a code span on the same line opens nothing; a backtick with no
     closing run of the same length on the line, or one after a backslash, is plain text.
-    Quoted and indented lines are kept here; RECORD_START and TEST_LINE do not match them."""
+    Quoted and indented lines are kept here; RECORD_START and TEST_LINE do not match them.
+    Returns (text, block) pairs: block is True for the first line of a fenced code block
+    or an HTML block, whose text is not read, so that a list item can be seen to end."""
     lines = text.splitlines()
     out = []
     fence = None  # the opening fence while inside a fenced code block
@@ -175,13 +180,22 @@ def visible_lines(text):
         opened = FENCE_OPEN.match(line)
         if opened and not (opened.group(1)[0] == "`" and "`" in line[opened.end():]):
             fence = opened.group(1)
+            out.append((line, True))
             i += 1
             continue
         if HTML_BLOCK.match(line):
+            out.append((line, True))
             while i < len(lines) and "-->" not in lines[i]:
                 i += 1
-            i += 1  # the block's last line is raw HTML too
-            continue
+            if i == len(lines):
+                break
+            # GitHub shows the text after "-->" on the block's last line, so it is read as a
+            # line of its own, through the inline comment rules below.
+            lines[i] = lines[i][lines[i].find("-->") + 3:].lstrip(" ")
+            line = lines[i]
+            if not line.strip():
+                i += 1
+                continue
         kept, k = [], 0
         while k < len(line):
             if line[k] == "\\" and line[k + 1:k + 2] in ESCAPABLE:
@@ -196,13 +210,13 @@ def visible_lines(text):
             elif line.startswith("<!--", k) and find_close(lines, i, k):
                 j, after = find_close(lines, i, k)
                 if j > i:  # the lines the comment spans are hidden; the text after it stays
-                    out.append("".join(kept))
+                    out.append(("".join(kept), False))
                     kept, i, line = [], j, lines[j]
                 k = after
             else:
                 kept.append(line[k])
                 k += 1
-        out.append("".join(kept))
+        out.append(("".join(kept), False))
         i += 1
     return out
 
@@ -240,8 +254,22 @@ def review_records(pr):
     records, skipped = [], []
     for _, text, why in posts:
         tests = None  # the test lines of the post's latest counted record
-        indent = 0  # the width of that record's list marker, if it has one
-        for line in visible_lines(text):
+        indent = 0  # while in that record's list item, the width of its marker
+        blank = False  # whether a blank line came just before
+        for line, block in visible_lines(text):
+            lead = len(line) - len(line.lstrip(" "))
+            if not block and not line.strip():
+                blank = True
+                continue
+            # The list item ends at a line indented less than its content that is not a
+            # lazy continuation: one after a blank line, a fence or HTML block, a new list
+            # item, a quote, or a heading.
+            if indent and lead < indent and (block or blank or LIST_ITEM.match(line)
+                                             or line.lstrip().startswith((">", "#"))):
+                indent = 0
+            blank = False
+            if block:
+                continue
             if RECORD_START.match(line):
                 tests = None
                 item = LIST_ITEM.match(line)
@@ -258,8 +286,7 @@ def review_records(pr):
                                 verdict.group(1).lower() if verdict else None,
                                 tests))
             elif tests is not None:
-                spaces = len(line) - len(line.lstrip(" "))
-                found = test_line(line[min(spaces, indent):])
+                found = test_line(line[min(lead, indent):])
                 if found:
                     tests.append(found)
     return records, skipped
@@ -342,7 +369,7 @@ def check(pr, compare, default_branch, base_prs=(), allow_behind=False):
             if at_head(sha, head) and not tests:
                 findings.append(("test-line",
                                  "the latest review record has no test line after it in the "
-                                 "same comment or review, in the form '<test targets>: passed "
+                                 "same comment or review, in the form 'make <targets>: passed "
                                  f"at {head[:7]}; <result>'"))
             elif at_head(sha, head) and not any(status == "passed" and at_head(t_sha, head)
                                                 for t_sha, status in tests):
@@ -695,6 +722,15 @@ def self_test():
                 f"   <!--\n{rec}\n{tested}\n-->",
                 f"<!-- never closed\n{rec}\n{tested}"),
             _cmp(), want_status=1, want=[f"is at {OLD[:7]}"])
+        run("a record after --> on the last line of a comment block counts",
+            _pr(_record(), f"<!-- x --> {rec.replace('merge', 'fix first')}\n{tested}"),
+            _cmp(), want_status=1, want=["says verdict fix first"])
+        run("a record after --> on the last line of a multi-line comment block counts",
+            _pr(_record(), f"<!-- a note\nmore -->  {rec.replace('merge', 'fix first')}\n{tested}"),
+            _cmp(), want_status=1, want=["says verdict fix first"])
+        run("text after --> on a block's last line goes through the inline comment rules",
+            _pr(_record("fix first"), f"<!-- x --> <!-- y --> {rec}\n{tested}"), _cmp(),
+            want=[ready])
         run("an inline comment hides the lines up to its --> in the same paragraph",
             _pr(_record(sha=OLD[:7]), f"Some text <!-- a note\n{rec}\n{tested}\nends --> here"),
             _cmp(), want_status=1, want=[f"is at {OLD[:7]}"])
@@ -740,6 +776,14 @@ def self_test():
         for marker, indent in (("- ", "  "), ("- ", "     "), ("1. ", "   "), ("12) ", "      ")):
             run(f"a test line indented {len(indent)} spaces under a {marker.strip()!r} record "
                 f"counts", _pr(f"{marker}{rec}\n{indent}{tested}"), _cmp(), want=[ready])
+        for gap in ("\n\n  ", "\n\n    "):
+            run(f"a test line after a blank line, indented {len(gap) - 2} spaces, is still in the "
+                f"list item", _pr(f"- {rec}{gap}{tested}"), _cmp(), want=[ready])
+        for ender in ("\n\nAfter the list.\n", "\n```\nx\n```", "\n<!-- x -->",
+                      "\n- another item\n"):
+            run(f"once {ender.strip()!r} ends the list item, a test line indented four spaces "
+                f"does not count", _pr(f"- {rec}{ender}\n    {tested}"), _cmp(), want_status=1,
+                want=[no_test])
         run("a test line indented more than three spaces past a list item's content is code",
             _pr(f"- {rec}\n      {tested}"), _cmp(), want_status=1, want=[no_test])
         run("a record at an old sha gets no test-line finding",

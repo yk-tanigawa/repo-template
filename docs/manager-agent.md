@@ -138,7 +138,7 @@ Every pull request carries a review record before it merges. The reviewer is som
 
 ```text
 Independent review: <who>, verdict <merge or fix first>, at <head sha>; <summary>
-<test targets>: passed at <head sha>; <result, such as the counts of passed and skipped>
+make <targets>: passed at <head sha>; <result, such as the counts of passed and skipped>
 Allowed departures: <rule's section>: <departure>; <the person's decision>
 ```
 
