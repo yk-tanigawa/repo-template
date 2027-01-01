@@ -568,7 +568,11 @@ proc_using() {
     local phys pid cwd cmd line rc=0
     [ "$proc_state" = ok ] || return 1
     phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
-    while IFS=$'\t' read -r pid cwd cmd; do
+    while IFS= read -r line; do
+        # Split by hand: read with IFS=tab would merge an empty cwd field,
+        # and the command line would take its place.
+        pid="${line%%$'\t'*}" cwd="${line#*$'\t'}"
+        cmd="${cwd#*$'\t'}" cwd="${cwd%%$'\t'*}"
         [ -n "$cwd" ] || continue
         case "$cwd" in
             "$phys"|"$phys"/*|"$1"|"$1"/*) echo "$pid (${cmd%% *}, working directory)"; return 0 ;;
@@ -1435,6 +1439,18 @@ EOF
     echo "in use: qstat prints something that is not a job list:"
     out="$(PATH="$tmp/bin-wrap:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(qstat -u printed something that is not a Grid Engine job list: usage: qstat'
+
+    # The process list as refresh_procs writes it, read by proc_using
+    # directly, so this runs without /proc too: process 42's working
+    # directory could not be read (an empty field) and its command line
+    # names wt-pfield; process 43 works in wt-pfield2.
+    echo "in use: process list with an empty working-directory field:"
+    mkdir -p "$tmp/procfields" "$tmp/wt-pfield" "$tmp/wt-pfield2"
+    printf '42\t\t%s/wt-pfield/run.sh --flag\n43\t%s/wt-pfield2\tsleep 60\n' "$tmp" "$tmp" > "$tmp/procfields/procs"
+    out="$(job_cache="$tmp/procfields"; proc_state=ok; proc_using "$tmp/wt-pfield")" || true
+    expect "an empty working directory does not take the command line's place" '^42 \(.*/wt-pfield/run\.sh, command line\)$'
+    out="$(job_cache="$tmp/procfields"; proc_state=ok; proc_using "$tmp/wt-pfield2")" || true
+    expect "a working directory is still found" '^43 \(sleep, working directory\)$'
 
     echo "in use: processes:"
     if [ -r "/proc/$$/cmdline" ]; then
