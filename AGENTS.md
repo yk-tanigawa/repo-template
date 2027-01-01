@@ -62,7 +62,7 @@ When resuming work in this repository:
 - `docs/privacy-guide.md`: individual-level data protection, data minimization, and personal-information handling.
 - `docs/automation-guide.md`: repeated work, scripts, `make` targets, pipelines, and consistency improvements.
 - `docs/agent-instructions.md`: maintaining clear, specific, non-conflicting `AGENTS.md`, `CLAUDE.md`, and nested instruction files, one canonical home for each instruction, and the `make check-ssot` check.
-- `docs/manager-agent.md`: the main agent as a manager of background subagents: delegating substantial editing, dependency waits, how many agents to run at once, staffing each task by the capabilities it needs, subagent prompts, deliverables and checks, review in proportion to risk, outward-facing actions, and pausing and resuming with tasks files and handoffs under `.claude/handoffs/`.
+- `docs/manager-agent.md`: the main agent as a manager of background subagents: delegating substantial editing, dependency waits, how many agents to run at once, staffing each task by the capabilities it needs, subagent prompts, deliverables and checks, review in proportion to risk, departures from written rules, outward-facing actions, and pausing and resuming with tasks files and handoffs under `.claude/handoffs/`.
 - `docs/template-adoption.md`: recording the source template version and catching up with upstream template changes.
 - `docs/local-development.md`: `Makefile` targets, environment setup, preview commands, build commands, and validation checklist.
 - `docs/repository-layout.md`: top-level files, path conventions, generated artifacts, and how to document project-specific layout.

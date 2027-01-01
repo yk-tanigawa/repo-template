@@ -128,6 +128,21 @@ The check catches unfinished work; review catches wrong work. Scale the review t
 
 When a deliverable fails review, re-delegate it with a sharper prompt or escalate it to a more capable agent, and record which in the tasks file. Do not relay unverified work as done. Report it as unconfirmed, following "Reporting What Was Done" in `docs/integrity.md`.
 
+### Departures From a Written Rule
+
+A written rule is an instruction in `AGENTS.md` or in a doc it routes to that a change either follows or breaks, such as soft wrap in Markdown, a status word on the first line of a progress comment, or no machine-local absolute paths in tracked files. A change that departs from a written rule is not a judgment call for the manager or a subagent, however small or easy to reverse the change is. The author can instead bring the change into line with the rule, which needs no decision. Otherwise the departure blocks the merge until the person decides one of two ways:
+
+- **Allow the departure** for this change. The pull request description records the rule's section, the departure, and the person's decision, so that a later review of the pull request does not report it again.
+- **Change the rule.** The new wording goes into the rule's doc section, in the same pull request or in one that merges first, following "One Source for Each Instruction" in `docs/agent-instructions.md`.
+
+This holds also where a project lets the manager decide reversible calls on its own and has the person review them later in a batch. A departure is never one of those calls, because a batch review finds it only after it has merged.
+
+A subagent whose task would need a departure stops and reports it to the manager, with the rule's section and its recommendation, as "The Manager Model" describes.
+
+Every review in the list in "Review in Proportion to the Risk", from the manager's review of a sample to an independent second review, reports each departure as a finding under its own heading, separate from comments on taste, and names the doc section of the rule it breaks. Taste covers what no written rule settles, such as a choice between two clear wordings. In the terms of "Review Findings" in `docs/issue-comments.md`, a departure is always required, never FYI only. The manager does not relay work with an open departure as done: it sends the change back to be fixed, or asks the person to decide, with the rule, the departure, and its recommendation.
+
+The `process-check` skill (`.claude/skills/process-check/SKILL.md`) gives the order of such a review for process text: pull request descriptions, issue and pull request comments, tasks files, and handoffs. Departures from the same rule that keep reaching review point to a rule with no enforcer ("When to Automate" in `docs/automation-guide.md`).
+
 ### Outward-Facing Actions
 
 A subagent stops before any action that others can see and the person has not approved, such as pushing a branch, opening or merging a pull request, filing an issue, posting a comment, or publishing a page. It leaves the work ready, for example as a local commit, and reports the action it would take next.
