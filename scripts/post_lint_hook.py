@@ -39,8 +39,9 @@ it is read as commands.
   script from there (no -c and no script argument once options are skipped up
   to the first other word or --, where -o, +o, -O and +O take a value; or -s;
   or a script argument of - or /dev/stdin), or of source or . /dev/stdin, given
-  directly or written by an earlier command of the same pipeline, as in
-  bash -o pipefail <<'EOF' or cat <<'EOF' | tee log | bash. A subshell,
+  directly or written by an earlier command of the same pipeline (| or |&, also
+  when a newline or a comment follows the pipe), as in bash -o pipefail <<'EOF'
+  or cat <<'EOF' | tee log | bash. A subshell,
   { ...; } group, if, loop or case counts as one command of the pipeline, on
   either side of the pipe: a shell inside one that a pipe feeds reads the pipe,
   as in cat <<'EOF' | { bash; };
@@ -56,8 +57,10 @@ stdin or named through a variable, a title named through a variable, gh run
 through xargs, find -exec or parallel, and a command it cannot parse that has gh
 issue, gh pr or gh api in command position. As a last check, the hook fails
 closed: when the command, with the heredoc bodies that the parser skips removed
-(also inside $(...), backticks and ${...})
-and then backslash line continuations joined, has gh followed by a posting
+(also inside $(...), backticks and ${...}, and inside a quoted script: a whole
+word in single quotes, or in double quotes without a backslash, after only plain
+words other than let, as in bash -c '...', eval '...' or ssh host '...') and
+then backslash line continuations joined, has gh followed by a posting
 subcommand and a body, comment or title flag more often than the parser found
 such gh commands, as with gh behind a wrapper it does not know or inside quoted
 text, the call is blocked. When the hook itself fails, it blocks a command that
@@ -120,11 +123,11 @@ class ParseError(Exception):
 
 # ---------------------------------------------------------------- shell tokenizer
 
-OPS = ("<<-", "<<<", "&&", "||", ";;", ">>", "<<", ">&", "<&", "&>", ">|",
+OPS = ("<<-", "<<<", "&&", "||", "|&", ";;", ">>", "<<", ">&", "<&", "&>", ">|",
        ";", "&", "|", "(", ")", "<", ">", "\n")
-SEPARATORS = {"&&", "||", ";", ";;", "&", "|", "\n", "(", ")"}
+SEPARATORS = {"&&", "||", ";", ";;", "&", "|", "|&", "\n", "(", ")"}
+PIPES = {"|", "|&"}
 WRITE_REDIRECTS = {">", ">>", "&>", ">|"}
-HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;&|<>()'\"]+))")
 # A heredoc delimiter the hook accepts: a word that starts with a letter, _ or a quote.
 HEREDOC_WORD_RE = re.compile(r"[ \t]*(?:['\"]|\\?[A-Za-z_])")
 # The text before a << inside the arguments of let, as in let x=1<<2.
@@ -136,6 +139,47 @@ def _heredoc_at(src: str, op_at: int, op_end: int) -> bool:
     is a word that starts with a letter, _ or a quote, and it is not in the arguments of let.
     Otherwise the text after it is read as commands, which is the stricter reading."""
     return bool(HEREDOC_WORD_RE.match(src, op_end)) and not LET_RE.search(src, 0, op_at)
+
+
+def _read_delim(src: str, j: int) -> Tuple[str, int]:
+    """The heredoc delimiter word that starts at src[j] (after spaces), with its quotes and
+    backslashes removed as tokenize removes them, and the index after it."""
+    n = len(src)
+    while j < n and src[j] in " \t":
+        j += 1
+    out: List[str] = []
+    while j < n and src[j] not in " \t\r\n;&|()<>":
+        c = src[j]
+        if c == "\\":
+            out.append("" if src.startswith("\\\n", j) else src[j + 1:j + 2])
+            j += 2
+        elif c == "'":
+            e = _close(src, j, "'")
+            out.append(src[j + 1:e])
+            j = e + 1
+        elif c == '"':
+            j += 1
+            while True:
+                if j >= n:
+                    raise ParseError('an unbalanced "')
+                if src[j] == '"':
+                    j += 1
+                    break
+                if src[j] == "\\" and j + 1 < n and src[j + 1] in '$`"\\\n':
+                    out.append("" if src[j + 1] == "\n" else src[j + 1])
+                    j += 2
+                else:
+                    out.append(src[j])
+                    j += 1
+        else:
+            out.append(c)
+            j += 1
+    return "".join(out), j
+
+
+# A word before a quoted script that cannot change how the script is read when a command joins
+# them with spaces, as eval and ssh do; let is left out, since it turns << into arithmetic.
+PLAIN_WORD_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
 
 
 def _inner_spans(src: str, start: int, end: int, spans: Optional[List[Tuple[int, int]]]) -> None:
@@ -238,10 +282,11 @@ def _match_paren(src: str, k: int, spans: Optional[List[Tuple[int, int]]] = None
             j = len(src) if e < 0 else e
             continue
         if not arithmetic and src.startswith("<<", j) and not src.startswith("<<<", j):
-            m = HEREDOC_RE.match(src, j)
-            if m and _heredoc_at(src, j, j + 2 + (m.group(1) == "-")):
-                pending.append((m.group(2) or m.group(3) or m.group(4) or "", m.group(1) == "-"))
-                j = m.end()
+            strip_tabs = src.startswith("<<-", j)
+            op_end = j + 2 + strip_tabs
+            if _heredoc_at(src, j, op_end):
+                delim, j = _read_delim(src, op_end)
+                pending.append((delim, strip_tabs))
                 continue
         if c == "\n" and pending:
             j = _skip_heredocs(src, j + 1, pending, spans=spans)
@@ -285,6 +330,18 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
                 heredocs.append((value, want_delim.pop(), len(toks) - 1))
         word, in_word = [], False
 
+    def script_word(start: int, end: int) -> None:
+        """Add the heredoc bodies of a quoted script to ``spans``: the quoted text src[start:end]
+        is a whole word, read as it is written, after only plain words of its command, as in
+        bash -c '...', eval '...' or ssh host '...'."""
+        if spans is None or "<<" not in src[start:end] or (end + 1 < n and src[end + 1] not in " \t\r\n;&|()<>"):
+            return
+        k = len(toks)
+        while k > 0 and toks[k - 1][0] == "word":
+            k -= 1
+        if all(PLAIN_WORD_RE.match(v) and v != "let" for _, v in toks[k:]):
+            _inner_spans(src, start, end, spans)
+
     def substitution(i: int) -> int:
         if src[i] in "$<>":
             e = _match_paren(src, i + 1, spans)
@@ -307,10 +364,13 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
             i += 2
         elif c == "'":
             e = _close(src, i, "'")
+            if not in_word:
+                script_word(i + 1, e)
             word.append(src[i + 1:e])
             in_word = True
             i = e + 1
         elif c == '"':
+            whole, start = not in_word, i + 1
             in_word = True
             i += 1
             while True:
@@ -318,6 +378,8 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
                     raise ParseError('an unbalanced "')
                 d = src[i]
                 if d == '"':
+                    if whole and "\\" not in src[start:i]:  # read as written: no backslash to remove
+                        script_word(start, i)
                     i += 1
                     break
                 if d == "\\" and i + 1 < n and src[i + 1] in '$`"\\\n':
@@ -419,10 +481,12 @@ def segments(toks: List[Tuple[str, str]], cwd: Optional[str], bodies: Optional[D
 
     while i < len(toks):
         kind, value = toks[i]
-        if kind == "op" and value in SEPARATORS:
+        if (kind, value) == ("op", "\n") and _after_pipe(toks, i):
+            first = i + 1  # the pipeline goes on after a newline (or a comment) that follows |
+        elif kind == "op" and value in SEPARATORS:
             flush(i - 1)
             first = i + 1
-            if value == "|":
+            if value in PIPES:
                 seg_feed = pipe_start
             elif value == "(":
                 stack.append(cwd)
@@ -456,6 +520,14 @@ def segments(toks: List[Tuple[str, str]], cwd: Optional[str], bodies: Optional[D
         i += 1
     flush(len(toks) - 1)
     return out
+
+
+def _after_pipe(toks: List[Tuple[str, str]], i: int) -> bool:
+    """Whether the newline token at toks[i] follows a pipe, with only newlines between them."""
+    k = i - 1
+    while k >= 0 and toks[k] == ("op", "\n"):
+        k -= 1
+    return k >= 0 and toks[k][0] == "op" and toks[k][1] in PIPES
 
 
 def _after_cd(words: List[str], cwd: Optional[str]) -> Optional[str]:
