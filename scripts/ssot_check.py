@@ -36,7 +36,8 @@ Checks (the name in brackets is the one used in the report and in fail_on):
   [link]      a pointer to a section that does not exist: a Markdown link
               with a #anchor, or the quoted-heading forms
               docs/x.md "Heading" and "Heading" in docs/x.md; in
-              docs/a.md "A" and "B" in docs/b.md, "B" may be in either file
+              docs/a.md "A" and "B" in docs/b.md, "B" may be in either file,
+              and a miss is external_link only when both files are external
   [external_link] a [link] finding whose target lies under one of the
               paths in links.external_paths, such as clones of related
               repositories under _repos/: the target is whatever is checked
@@ -52,6 +53,8 @@ Checks (the name in brackets is the one used in the report and in fail_on):
   [hierarchy] a link that bypasses a subdirectory's README.md index and
               points straight into that subdirectory
 
+The hint of a [decision] finding names only a canonical sentence that meets
+the minimum.
 Files whose first line matches the generated marker are skipped.
 
   --root DIR    repository to check (default: the parent of scripts/)
@@ -771,11 +774,13 @@ class Checker:
         return None
 
     def nearest(self, text):
-        """The canonical sentence closest to text by cosine, as a hint, or None."""
+        """The canonical sentence closest to text by cosine, as a hint, or None.
+        Like restatement(), it considers only canonical sentences that are
+        long_enough(), so the hint never names one that no check would match."""
         best = None
         for s in split_sentences(text) or [text]:
             for _cov, cos, _sh, i in self.candidates(set(stems(s))):
-                if best is None or cos > best[0]:
+                if self.sent_long[i] and (best is None or cos > best[0]):
                     best = (cos, i)
         return best
 
@@ -986,10 +991,15 @@ class Checker:
                         targets.append(target_rel)
                     elif self.in_canonical_dir(path):
                         self.add_link(rel, where, path, "file not found: %s" % path)
-                # A heading that may be in either file needs to be in one.
+                # A heading that may be in either file needs to be in one. The
+                # miss is external_link only when every candidate file is
+                # external: a file inside the repository is current, and a
+                # broken pointer that may be meant for it stays strict.
                 found_in = [t for t in targets if self.doc(t).has_section(heading)]
                 if targets and not found_in:
-                    self.add_link(rel, where, targets[0], 'no heading or bold lead-in "%s" in %s' % (heading, " or ".join(targets)))
+                    internal = [t for t in targets if not self.is_external(t)]
+                    self.add_link(rel, where, (internal or targets)[0],
+                                  'no heading or bold lead-in "%s" in %s' % (heading, " or ".join(targets)))
                 elif any(self.in_canonical_dir(t) for t in found_in):
                     ok += 1
         return ok
@@ -1465,6 +1475,60 @@ def run_edge_tests(tmp, expect):
            "a copy of a short canonical rule that names a file in a code span is still restated")
     expect(not short_restated("short/SKILL.md:5"),
            "negative control: a pointer bullet that is only a path is not restated by a sentence that names it")
+
+    # The minimum counts distinct stems: "Keep the private repository
+    # private." has four stems with a repeat, so three distinct ones. It
+    # is not matched when copied (both sides are short), nor by a longer
+    # pointer sentence (only the canonical side is short).
+    repeat = os.path.join(tmp, "repeat")
+    write_tree(repeat, {
+        "docs/repos.md": "# Repos\n\n- Keep the private repository private.\n",
+        ".claude/skills/repeat/SKILL.md": "# Repeat\n\n- Keep the private repository private.\n"
+                                          "- Keep the private repository private always.\n",
+    })
+    repeat_findings = Checker(repeat, load_config(None), None).run()
+    expect(not any(c in ("restated", "rule") and "repeat/SKILL.md:3" in w for c, w, _m in repeat_findings),
+           "negative control: a copy of a canonical sentence with fewer than rule_min_words distinct stems is not matched")
+    expect(not any(c in ("restated", "rule") and "repeat/SKILL.md:4" in w for c, w, _m in repeat_findings),
+           "negative control: nor is a longer pointer sentence that covers it")
+
+    # The decision hint names only a canonical sentence that meets the
+    # minimum: "Ask the maintainer first." has three stems.
+    hint = os.path.join(tmp, "hint")
+    write_tree(hint, {
+        "docs/ask.md": "# Ask\n\n## Merging\n\nAsk the maintainer first.\n\n## Releases\n\n"
+                       "The maintainer tags each release from the main branch after the checks pass.\n",
+        ".claude/skills/hint/SKILL.md": "# Hint\n\n1. Ask the maintainer before merging.\n2. The maintainer approves releases.\n",
+    })
+    hint_findings = [(w, m) for c, w, m in Checker(hint, load_config(None), None).run() if c == "decision"]
+    expect(any("hint/SKILL.md:3" in w for w, _m in hint_findings)
+           and not any("hint/SKILL.md:3" in w and "Ask the maintainer first" in m for w, m in hint_findings),
+           "the decision hint does not name a canonical sentence below the minimum")
+    expect(any("hint/SKILL.md:4" in w and "nearest canonical sentence" in m and "tags each release" in m
+               for w, m in hint_findings), "the decision hint still names a canonical sentence that meets the minimum")
+
+    # A missing heading with two candidate files is link when either file is
+    # inside the repository, and external_link only when both are external.
+    either = os.path.join(tmp, "either")
+    write_tree(either, {
+        "docs/a.md": "# A\n\n## Alpha\n\nText.\n",
+        "_repos/x/docs/b.md": "# B\n\n## Beta\n\nText.\n",
+        "_repos/x/docs/c.md": "# C\n\n## Delta\n\nText.\n",
+        ".claude/skills/either/SKILL.md": "# Either\n\n"
+        "1. See _repos/x/docs/b.md \"Beta\" and \"Gamma\" in docs/a.md.\n"
+        "2. See docs/a.md \"Alpha\" and \"Gamma\" in _repos/x/docs/b.md.\n"
+        "3. See _repos/x/docs/b.md \"Beta\" and \"Gamma\" in _repos/x/docs/c.md.\n",
+    })
+    either_config = load_config(None)
+    either_config["links"] = {"external_paths": ["_repos/"]}
+    either_findings = Checker(either, either_config, None).run()
+
+    def either_is(line, check):
+        return [c for c, w, _m in either_findings if "either/SKILL.md:%d" % line in w] == [check]
+
+    expect(either_is(3, "link"), "a missing heading whose forward file is external but whose other file is not is link")
+    expect(either_is(4, "link"), "a missing heading whose forward file is in the repository is link")
+    expect(either_is(5, "external_link"), "negative control: a missing heading whose two files are both external is external_link")
 
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
