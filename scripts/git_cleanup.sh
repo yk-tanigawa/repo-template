@@ -58,12 +58,15 @@
 # <main worktree>/.claude/worktrees/ that git does not list as worktrees, such
 # as what a failed `git worktree remove` leaves. Each is listed as DELETE when
 # nothing would be lost, else KEEP with up to 5 files git does not hold.
-# Nothing is lost when every file outside __pycache__/ has content that is a
-# blob in the repository, or is identical to the same path in the main checkout
-# (such as .env.local), every symlink matches the same path in the main checkout
-# (such as _data) or is a tracked symlink, and a top-level .git file only points
-# to a git dir. Any other entry, or a failed or short hash-object or cat-file
-# run, keeps the directory. The in-use checks above apply, with "changed
+# Nothing is lost when every file outside __pycache__/ has content that git
+# holds, or is identical to the same path in the main checkout (such as
+# .env.local), every symlink matches the same path in the main checkout (such
+# as _data) or is a tracked symlink, and a top-level .git file only points to a
+# git dir. git holds a content when it is a blob that a commit reachable from a
+# ref or a worktree's HEAD, or the index of a registered worktree, refers to; a
+# blob only `git add` wrote, in a worktree whose index is gone, does not count.
+# Any other entry, or a failed or short hash-object, cat-file or rev-list run,
+# keeps the directory. The in-use checks above apply, with "changed
 # recently" meaning any file in it. --execute checks registration and content
 # again right before it deletes each leftover. When `git worktree remove` fails after
 # git has unregistered the worktree, the same check runs on what is left and,
@@ -632,20 +635,24 @@ registered_paths() {
 
 # Check whether deleting directory $1 would lose anything. Return 0 when
 # nothing would be lost: every entry outside __pycache__/ directories is
-#   - a regular file whose content is a blob in this repository's object store
-#     (git hash-object, then git cat-file --batch-check, one process each), or
+#   - a regular file whose content is a blob git holds: one in this
+#     repository's object store (git hash-object, then git cat-file
+#     --batch-check, one process each) that something reachable refers to
+#     (see lo_unheld), or
 #   - a regular file or symlink identical to the one at the same relative path
 #     in the main worktree ($main_wt), such as the .env.local and _data link
 #     that make worktree-setup puts in a worktree, or
-#   - a symlink whose target text is a blob in the object store (a tracked
-#     symlink), or
+#   - a symlink whose target text is a blob git holds (a tracked symlink), or
 #   - a .git file at the top that only points to a git dir ("gitdir: ...").
 # Anything else, including fifos, sockets and devices, is something git lacks.
+# A blob that is only in the object store, such as what `git add` wrote in a
+# worktree whose index went with its registration, is not held: nothing
+# refers to it, and gc prunes it.
 # Return 1 to keep the directory, with lo_reason set and up to 5 entries git
-# lacks in lo_examples. The check fails closed: if find, hash-object or cat-file
-# fails, or prints a different number of lines than there are files, or a file
-# name contains a newline, the directory is kept with the error as lo_reason.
-# On 0, lo_summary describes what was checked.
+# lacks in lo_examples. The check fails closed: if find, hash-object, cat-file
+# or rev-list fails, or prints a different number of lines than there are
+# files, or a file name contains a newline, the directory is kept with the
+# error as lo_reason. On 0, lo_summary describes what was checked.
 lo_reason="" lo_examples="" lo_summary=""
 leftover_check() {
     local w rc=0
@@ -664,12 +671,57 @@ leftover_check() {
     return "$rc"
 }
 
+# Print the path of each "<blob>\t<path>" line of file $1 whose blob nothing
+# reachable refers to: no tree of a commit reachable from a ref (refs/, tags
+# and stashes included) or from the HEAD of any worktree, and no index of a
+# registered worktree. Reflogs do not count, as they expire. $2 is a scratch
+# directory. Return 1 when git rev-list fails.
+#
+# Two passes, so that the usual case stays cheap: first the trees at those
+# tips and the indexes only (--no-walk), then, for the blobs not found there,
+# the whole history, as for a file that changed in main since the worktree
+# was cut. A blob no pass finds, such as one only `git add` wrote, costs the
+# full walk; one that is not in the object store at all never gets here.
+lo_unheld() {
+    local w="$2" pass
+    cp "$1" "$w/unheld" || return 1
+    for pass in --no-walk ""; do
+        [ -s "$w/unheld" ] || break
+        # rev-list prints "<id>" or "<id> <path>" per object. awk reads all
+        # of it, so rev-list cannot die of SIGPIPE; a failing rev-list fails
+        # the pipeline under pipefail.
+        # shellcheck disable=SC2086  # $pass is one word, or none
+        if ! git rev-list --objects $pass --all --indexed-objects 2> "$w/err" \
+            | LC_ALL=C awk '
+                NR == FNR {
+                    t = index($0, "\t"); h[NR] = substr($0, 1, t - 1); l[NR] = $0
+                    want[h[NR]] = 1; n = NR; next
+                }
+                { sub(/ .*/, ""); if ($0 in want) got[$0] = 1 }
+                END { for (i = 1; i <= n; i++) if (!(h[i] in got)) print l[i] }
+            ' "$w/unheld" - > "$w/unheld.next"; then
+            lo_reason="the content check failed: git rev-list: $(head -n 1 "$w/err"); review by hand"
+            return 1
+        fi
+        mv "$w/unheld.next" "$w/unheld" || return 1
+    done
+    cut -f 2- "$w/unheld"
+}
+
 # leftover_check for directory $1, with scratch files in directory $2.
 leftover_check_in() {
-    local d="$1" w="$2" n n_nul n_hash n_check n_lack=0 rel f t
+    local d="$1" w="$2" n n_nul n_hash n_check n_lack=0 rel f t h
     lack() {  # lack <relative path> [note]
         n_lack=$((n_lack + 1))
         if [ "$n_lack" -le 5 ]; then lo_examples="$lo_examples"$'\n'"$1${2:+ ($2)}"; fi
+    }
+    # A regular file git does not hold is still safe to lose when it is the
+    # top .git pointer or a copy of the main checkout's file at that path.
+    lack_file() {  # lack_file <path> [note]
+        rel="${1#"$d"/}"
+        if [ "$rel" = .git ] && [ "$(head -c 8 "$1" 2>/dev/null)" = "gitdir: " ]; then return 0; fi
+        if [ -f "$main_wt/$rel" ] && [ ! -L "$main_wt/$rel" ] && cmp -s "$1" "$main_wt/$rel"; then return 0; fi
+        lack "$rel" "${2:-}"
     }
     # Regular files outside __pycache__, NUL-separated so that a newline in a
     # name shows as a count mismatch rather than as two paths.
@@ -707,31 +759,47 @@ leftover_check_in() {
             lo_reason="the content check failed: git cat-file checked $n_check of $n hash(es); review by hand"
             return 1
         fi
-        # A file is held when cat-file answers "<its hash> blob"; anything
-        # else, including a line out of step, counts as missing.
-        if ! paste -d '\t' "$w/hashes" "$w/checked" "$w/files" \
-            | awk -F '\t' '$2 != $1 " blob" { sub(/^[^\t]*\t[^\t]*\t/, ""); print }' > "$w/missing"; then
+        # A file whose blob cat-file finds ("<its hash> blob") goes on to the
+        # reachability check; anything else, including a line out of step,
+        # is missing.
+        if ! paste -d '\t' "$w/hashes" "$w/checked" "$w/files" > "$w/joined" \
+            || ! awk -F '\t' '$2 != $1 " blob" { sub(/^[^\t]*\t[^\t]*\t/, ""); print }' "$w/joined" > "$w/missing" \
+            || ! awk -F '\t' '$2 == $1 " blob" { h = $1; sub(/^[^\t]*\t[^\t]*\t/, ""); print h "\t" $0 }' "$w/joined" > "$w/present"; then
             lo_reason="the content check failed: could not compare the hashes; review by hand"
             return 1
         fi
-        while IFS= read -r f; do
-            rel="${f#"$d"/}"
-            if [ "$rel" = .git ] && [ "$(head -c 8 "$f" 2>/dev/null)" = "gitdir: " ]; then continue; fi
-            if [ -f "$main_wt/$rel" ] && [ ! -L "$main_wt/$rel" ] && cmp -s "$f" "$main_wt/$rel"; then continue; fi
-            lack "$rel"
-        done < "$w/missing"
+        while IFS= read -r f; do lack_file "$f"; done < "$w/missing"
+    else
+        : > "$w/present"
     fi
     while IFS= read -r f; do
         rel="${f#"$d"/}"
         if [ -L "$f" ]; then
             t="$(readlink "$f")" || { lack "$rel" "symlink"; continue; }
             if [ -L "$main_wt/$rel" ] && [ "$(readlink "$main_wt/$rel")" = "$t" ]; then continue; fi
-            if git cat-file -e "$(printf '%s' "$t" | git hash-object --stdin)^{blob}" 2>/dev/null; then continue; fi
+            if h="$(printf '%s' "$t" | git hash-object --stdin)" && git cat-file -e "$h^{blob}" 2>/dev/null; then
+                printf '%s\t%s\n' "$h" "$f" >> "$w/present"
+                continue
+            fi
             lack "$rel" "symlink"
         else
             lack "$rel" "not a regular file or symlink"
         fi
     done < "$w/other"
+    # Blobs in the object store that nothing reachable refers to.
+    if [ -s "$w/present" ]; then
+        if ! lo_unheld "$w/present" "$w" > "$w/unheld.paths"; then
+            [ -n "$lo_reason" ] || lo_reason="the content check failed: could not check which blobs git holds; review by hand"
+            return 1
+        fi
+        while IFS= read -r f; do
+            if [ -L "$f" ]; then
+                lack "${f#"$d"/}" "symlink, in no commit or index"
+            else
+                lack_file "$f" "in no commit or index"
+            fi
+        done < "$w/unheld.paths"
+    fi
     if [ "$n_lack" -gt 0 ]; then
         lo_reason="$n_lack file(s) git does not hold, for example:"
         return 1
@@ -1589,8 +1657,11 @@ EOF
     # `git worktree remove` unregisters and deletes it, puts its files and a
     # __pycache__ back, and fails with "Directory not empty", as a removal can
     # on some network file systems; in wt-fail-new it also leaves a file git
-    # does not have. With STUB_GIT_HASH=short, `git hash-object --stdin-paths`
-    # drops its last line, as a file vanishing during the check would.
+    # does not have, and in wt-fail-staged a file whose content is a blob in
+    # the object store that nothing refers to, as `git add` leaves once the
+    # worktree's index is gone. With STUB_GIT_HASH=short, `git hash-object
+    # --stdin-paths` drops its last line, as a file vanishing during the
+    # check would, and with STUB_GIT_REVLIST=fail, `git rev-list` fails.
     (
         set -e
         mkdir -p "$tmp/bin-git"
@@ -1604,9 +1675,16 @@ case "$1 $2 ${3##*/}" in
         mv "$p.stub-copy" "$p"
         mkdir -p "$p/pkg/__pycache__" && echo x > "$p/pkg/__pycache__/m.pyc"
         if [ "${p##*/}" = wt-fail-new ]; then echo new > "$p/appeared.txt"; fi
+        if [ "${p##*/}" = wt-fail-staged ]; then
+            echo 'staged, never committed' > "$p/a.txt" && "$real" hash-object -w "$p/a.txt" >/dev/null
+        fi
         echo "error: failed to delete '$p': Directory not empty" >&2
         exit 128 ;;
 esac
+if [ "$1" = rev-list ] && [ "${STUB_GIT_REVLIST:-}" = fail ]; then
+    echo "fatal: stub: rev-list failed" >&2
+    exit 128
+fi
 if [ "$1 $2" = "hash-object --stdin-paths" ] && [ "${STUB_GIT_HASH:-}" = short ]; then
     "$real" "$@" | sed '$d'
     exit 0
@@ -1617,14 +1695,17 @@ EOF
         chmod +x "$tmp/bin-git/git"
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-ok" main
         git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-new" main
+        git -C "$tmp/work" worktree add -q --detach "$tmp/wt-fail-staged" main
         mkdir "$tmp/work/.claude/worktrees/lo-short"
         cp "$tmp/work/a.txt" "$tmp/work/b.txt" "$tmp/work/.claude/worktrees/lo-short/"
     ) || { echo "FAIL: could not build the stub git fixture"; return 1; }
     backdate "$tmp"
 
-    echo "leftover check fails closed (hash-object prints too few lines):"
+    echo "leftover check fails closed (hash-object prints too few lines, rev-list fails):"
     out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_HASH=short bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "a short hash list keeps the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: git hash-object printed 1 hash\(es\) for 2 file\(s\)'
+    out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_REVLIST=fail bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "a failing rev-list keeps the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: git rev-list: fatal: stub: rev-list failed'
     out="$(PATH="$tmp/bin-git:$PATH" bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "the same leftover is deleted when the check works" 'DELETE  .*/lo-short  not a registered worktree; nothing would be lost'
 
@@ -1634,12 +1715,58 @@ EOF
     expect "what git left is removed" '^removed leftover files in .*/wt-fail-ok \(all content in git\)$'
     expect "a leftover with a new file is kept" 'KEEP    .*/wt-fail-new  git unregistered it but left files; 1 file\(s\) git does not hold'
     expect "the new file is named" '^            appeared\.txt$'
+    expect "a leftover whose file is a blob nothing refers to is kept" 'KEEP    .*/wt-fail-staged  git unregistered it but left files; 1 file\(s\) git does not hold'
+    expect "the file is named as in no commit or index" '^            a\.txt \(in no commit or index\)$'
     expect "the kept leftover counts as a failure" 'Some deletions failed'
     expect "listed leftover is removed" '^removed leftover .*/lo-short \(all content in git\)$'
     if [ -e "$tmp/wt-fail-ok" ]; then echo "  FAIL  wt-fail-ok should be removed"; fails=$((fails + 1)); else echo "  ok    wt-fail-ok removed"; fi
     if [ -f "$tmp/wt-fail-new/appeared.txt" ]; then echo "  ok    wt-fail-new kept"; else echo "  FAIL  wt-fail-new should be kept"; fails=$((fails + 1)); fi
+    if [ -f "$tmp/wt-fail-staged/a.txt" ]; then echo "  ok    wt-fail-staged kept"; else echo "  FAIL  wt-fail-staged should be kept"; fails=$((fails + 1)); fi
     if [ -e "$tmp/work/.claude/worktrees/lo-short" ]; then echo "  FAIL  lo-short should be removed"; fails=$((fails + 1)); else echo "  ok    lo-short removed"; fi
     if [ -f "$tmp/work/.claude/worktrees/lo-new/notes.txt" ]; then echo "  ok    lo-new survives every --execute"; else echo "  FAIL  lo-new should be kept"; fails=$((fails + 1)); fi
+
+    # A blob counts as held only when something reachable refers to it.
+    #   lo-staged: was a worktree on branch staged-wt whose a.txt was changed
+    #     and staged (git add) but never committed, then unregistered, so its
+    #     index is gone. The staged blob is still in the object store. It also
+    #     holds a symlink whose target text is a blob nothing refers to.
+    #   lo-hist: h.txt as it was in the parent of the commit tag hist-tag
+    #     points to: in history only, at no tip.
+    #   lo-idx: a file whose content is staged, not committed, in the
+    #     registered worktree wt-idx, whose index refers to it.
+    (
+        set -e
+        cd "$tmp/work"
+        lo=.claude/worktrees
+        git worktree add -q -b staged-wt $lo/lo-staged main
+        echo 'staged, never committed' > $lo/lo-staged/a.txt
+        ln -s staged-link-target $lo/lo-staged/link
+        git -C $lo/lo-staged add a.txt link
+        rm -rf .git/worktrees/lo-staged
+        git worktree prune
+        b1="$(echo 'h v1' | git hash-object -w --stdin)"
+        b2="$(echo 'h v2' | git hash-object -w --stdin)"
+        c1="$(git commit-tree -p main -m h1 "$(printf '100644 blob %s\th.txt\n' "$b1" | git mktree)")"
+        git tag hist-tag "$(git commit-tree -p "$c1" -m h2 "$(printf '100644 blob %s\th.txt\n' "$b2" | git mktree)")"
+        mkdir $lo/lo-hist && echo 'h v1' > $lo/lo-hist/h.txt
+        git worktree add -q --detach "$tmp/wt-idx" main
+        echo 'staged in a registered worktree' > "$tmp/wt-idx/i.txt"
+        git -C "$tmp/wt-idx" add i.txt
+        mkdir $lo/lo-idx && cp "$tmp/wt-idx/i.txt" $lo/lo-idx/
+        backdate $lo/lo-staged $lo/lo-hist $lo/lo-idx
+    ) || { echo "FAIL: could not build the staged-content fixture"; return 1; }
+
+    echo "leftover whose content is only staged:"
+    out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "a leftover with a change only staged is kept" 'KEEP    .*/lo-staged  not a registered worktree; 2 file\(s\) git does not hold'
+    expect "the staged file is named" '^            a\.txt \(in no commit or index\)$'
+    expect "the staged symlink is named" '^            link \(symlink, in no commit or index\)$'
+    expect "a leftover with content in history only is deleted" 'DELETE  .*/lo-hist  not a registered worktree; nothing would be lost \(1 file'
+    expect "a leftover with content a registered index holds is deleted" 'DELETE  .*/lo-idx  not a registered worktree; nothing would be lost \(1 file'
+    out="$(bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    if [ -f "$tmp/work/.claude/worktrees/lo-staged/a.txt" ]; then echo "  ok    lo-staged kept by --execute"; else echo "  FAIL  lo-staged should be kept"; fails=$((fails + 1)); fi
+    if [ -e "$tmp/work/.claude/worktrees/lo-hist" ]; then echo "  FAIL  lo-hist should be removed"; fails=$((fails + 1)); else echo "  ok    lo-hist removed"; fi
+    if [ -e "$tmp/work/.claude/worktrees/lo-idx" ]; then echo "  FAIL  lo-idx should be removed"; fails=$((fails + 1)); else echo "  ok    lo-idx removed"; fi
 
     # A branch with far more unmerged commits than two pipe buffers (64 KiB
     # each) hold in `git cherry` output, built with git fast-import. A
