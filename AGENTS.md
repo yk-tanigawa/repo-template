@@ -65,6 +65,7 @@ When resuming work in this repository:
 - `docs/manager-agent.md`: the main agent as a manager of background subagents: delegating substantial editing, dependency waits, how many agents to run at once, staffing each task by the capabilities it needs, subagent prompts, deliverables and checks, review in proportion to risk, the review record and `make merge-check`, departures from written rules, outward-facing actions, and pausing and resuming with tasks files and handoffs under `.claude/handoffs/`.
 - `docs/template-adoption.md`: recording the source template version and catching up with upstream template changes.
 - `docs/local-development.md`: `Makefile` targets, environment setup, preview commands, build commands, and validation checklist.
+- `docs/env-local-loader.md`: proposal, not yet in effect, to read `.env.local` through a loader instead of `include`: make-level uses, how recipes get the values, precedence, migration, and the implementation plan.
 - `docs/repository-layout.md`: top-level files, path conventions, generated artifacts, and how to document project-specific layout.
 - `docs/related-repositories.md`: ignored `_repos/` symlinks, `.env.local` variables, and boundaries for related local clones.
 - `docs/external-data-layout.md`: separating tracked source files from Box, Drive, raw-data, and other external storage.
