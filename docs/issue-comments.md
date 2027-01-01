@@ -4,7 +4,7 @@ This document describes how to write an issue body, progress comments on an issu
 
 ## Status Words
 
-Many trackers record only whether an issue is open or closed. Record a finer status as the first line of each progress comment, using one of these words:
+Many trackers record only whether an issue is open or closed. Record a finer status on the first line of each progress comment, or, in a comment written with an agent, on the line right after the agent line ("Comments Written With an Agent"). Use one of these words:
 
 | Status | Meaning |
 | --- | --- |
@@ -20,7 +20,7 @@ An adopting project may rename these words or map them to tracker labels. If it 
 
 ## Comment Format
 
-Start with a status line. It holds the status word and a brief reason. For `in_progress`, `in_review`, and `blocked`, it also names who acts next.
+Start with a status line, right after the agent line in a comment written with an agent. It holds the status word and a brief reason. For `in_progress`, `in_review`, and `blocked`, it also names who acts next.
 
 Follow the status line with short bullets for what is done, what remains, what blocks progress, and the next action with its owner. Omit any bullet that would be empty. Every progress comment states the next action and its owner.
 
@@ -110,6 +110,32 @@ Keep the reply file outside tracked paths, or delete it after use.
 
 In a public repository, follow "References Involving a Private Repository" in `docs/writing-guide.md`. Do not cite issues, pull requests, commits, or files from a private repository in a reply, even when the work was motivated there.
 
+## Posting From the Command Line
+
+An agent that posts an issue, a pull request, or a comment with `gh` writes the body to a file, checks the file, and then posts that same file:
+
+1. Write the body to a file outside tracked paths, such as the task's scratch folder.
+2. Run `make post-lint FILE=<file> KIND=comment|pr|issue`. Add `CLOSES=1` when the post closes an issue, and `NO_STATUS=1` for a comment that is not a progress comment (see below). A pull request body with a GitHub closing keyword, such as `Fixes #4`, is checked as closing without `CLOSES=1`. To check a title, write it to a file and use `KIND=title`. Fix each finding and run it again until it passes.
+3. Post the file in a separate command: `gh issue comment <N> --body-file <file>`, `gh issue create --body-file <file>`, `gh pr create --body-file <file>`, `gh pr edit <N> --body-file <file>`, or `gh api ... -F body=@<file>` to edit a comment ("Editing a Comment From the Command Line"). A body passed inline with `--body` is not the file that was checked.
+
+Each finding prints its line number and the section that states its rule:
+
+| Check | What it flags | Section |
+| --- | --- | --- |
+| `agent-line` | a comment whose first line does not say that an agent wrote it | "Comments Written With an Agent" |
+| `status-word` | a comment whose line right after the agent line does not start with a word from the table in "Status Words" | "Status Words" |
+| `follow-up` | in a post that closes an issue, or a comment whose status is `done`, a line that names follow-up work, such as a "Remaining:" bullet, without a link to an issue (`#N`, `owner/repo#N`, or an issue or pull request URL) | "Status Words" |
+| `private-name` | a name listed in `POST_LINT_PRIVATE_NAMES`, also in a title | "References Involving a Private Repository" in `docs/writing-guide.md` |
+| `local-path` | an absolute path into a home folder, such as `/Users/<name>/` or a `file://` URL to one, or into a macOS temporary folder, also in a title | "Links and Paths" in `docs/writing-guide.md`; "Content Rules" |
+
+**Comments that are not progress comments.** A reply to a review comment, a review finding, an image post, or a decision record needs no status word. Pass `NO_STATUS=1`, or add the line `<!-- post-lint: no-status -->` to the body. GitHub does not show that line, and the hook below reads it, since the hook cannot pass `NO_STATUS=1`.
+
+**Private repository names.** Tracked files cannot name private repositories, so the names come from `POST_LINT_PRIVATE_NAMES` in `.env.local`: the private repositories that posts from this checkout must not name, as `owner/repo` or `repo`, separated by spaces. Leave out the repository itself and any name that a recorded exemption covers ("Exemptions" in `docs/writing-guide.md`). With no names set, the check is skipped, and the output says so in a `note:` line.
+
+**Limits.** The checks are heuristics. The follow-up check looks for words such as "follow-up", "left for", and "deferred", and misses other wording. The path check knows only common home and temporary folders. A clean run does not replace reading the draft, and the approval step in "Before Posting or Pushing Text That Involves a Private Repository" in `docs/writing-guide.md` still applies.
+
+In Claude Code, the optional post-lint hook runs this check on the body files and titles of `gh` posts and blocks inline bodies and comments. See "Post-Lint Hook" in `docs/local-development.md`.
+
 ## Reports to Other Repositories
 
 An issue or pull request in another repository, such as a bug report to an upstream project, is written for that project's readers:
@@ -140,4 +166,4 @@ make post-image-assets IMAGE_REF=pr-42/before-after IMAGES='$(PROJECT_EXTERNAL_D
 
 ## Comments Written With an Agent
 
-When an agent posts a comment on a person's behalf, the comment starts with a line that says so, such as "Written with Claude Code". When the comment records that person's decisions, keep their decisions in a separate section from the agent's own notes.
+When an agent posts a comment on a person's behalf, the comment starts with a line that says so, such as "Written with Claude Code". In a progress comment, the status line follows it directly ("Comment Format"). When the comment records that person's decisions, keep their decisions in a separate section from the agent's own notes.

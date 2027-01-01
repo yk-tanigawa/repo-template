@@ -84,7 +84,7 @@ PYTEST_ARGS ?=
 
 .PHONY: help setup setup-data setup-related-repos install dev build test lint format clean git-cleanup check-git-cleanup
 .PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup check-env-local check-ssot
-.PHONY: pytest pytest-all check-pytest
+.PHONY: pytest pytest-all check-pytest post-lint check-post-lint
 
 help:
 	@echo "Available commands:"
@@ -108,6 +108,9 @@ help:
 	@echo "  make post-image-assets IMAGE_REF=<name> IMAGES='<files>'"
 	@echo "                 - Push images to refs/assets/<name> and print comment Markdown"
 	@echo "  make check-post-image-assets - Self-test scripts/post_image_assets.sh"
+	@echo "  make post-lint FILE=<path> KIND=comment|pr|issue|title [CLOSES=1] [NO_STATUS=1]"
+	@echo "                 - Check an issue, pull request, or comment draft, or a title, before posting"
+	@echo "  make check-post-lint - Self-test scripts/check_post_body.py and scripts/post_lint_hook.py"
 	@echo "  make check-lint - Self-test scripts/lint.sh"
 	@echo "  make check-worktree-setup - Self-test scripts/worktree_setup.sh"
 	@echo "  make check-pytest - Self-test scripts/run_pytest.sh"
@@ -217,7 +220,7 @@ dev:
 build:
 	@echo "Replace with project-specific build or render command"
 
-test: lint check-git-cleanup check-post-image-assets check-lint check-worktree-setup check-env-local check-ssot check-pytest pytest
+test: lint check-git-cleanup check-post-image-assets check-post-lint check-lint check-worktree-setup check-env-local check-ssot check-pytest pytest
 	@echo "Replace with project-specific test command"
 
 # Routine and full pytest runs. scripts/run_pytest.sh adds -m "not slow" to the
@@ -283,6 +286,26 @@ endif
 
 check-post-image-assets:
 	@bash "$(POST_IMAGE_ASSETS)" --self-test
+
+POST_LINT ?= scripts/check_post_body.py
+FILE ?=
+KIND ?=
+CLOSES ?=
+NO_STATUS ?=
+
+# Check an issue, pull request, or comment draft before posting it. The script
+# reads POST_LINT_PRIVATE_NAMES, which make exports from .env.local. See
+# "Posting From the Command Line" in docs/issue-comments.md.
+post-lint:
+ifeq (,$(and $(strip $(FILE)),$(strip $(KIND))))
+	@echo "Usage: make post-lint FILE=<path> KIND=comment|pr|issue|title [CLOSES=1] [NO_STATUS=1]"
+	@exit 2
+else
+	@python3 "$(POST_LINT)" $(call shq,$(FILE)) --kind $(call shq,$(KIND)) $(if $(filter 1,$(strip $(CLOSES))),--closes) $(if $(filter 1,$(strip $(NO_STATUS))),--no-status)
+endif
+
+check-post-lint:
+	@python3 "$(POST_LINT)" --self-test
 
 # Single-source-of-truth check for instructions: duplicated or restated rules,
 # pointers to missing sections, and (with SSOT_MEMORY_DIR set) agent memory
