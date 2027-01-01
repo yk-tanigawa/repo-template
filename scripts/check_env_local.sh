@@ -45,12 +45,17 @@
 #   includes that copy and deletes it.
 # - line N (reason); line M (reason): lines that are refused.
 #
+# Warnings go to stderr, apart from that line: a non-path value that ends in
+# spaces before a # comment is accepted, and reported as `warning: ... line N
+# (NAME)`, because make keeps those spaces in the value. Comments belong on
+# their own line.
+#
 # Exit status: 0 for OK and UNLISTED, 1 otherwise, 2 on a usage error.
 
 set -uo pipefail
 export LC_ALL=C
 
-usage() { sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; }
 
 assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
 operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
@@ -105,7 +110,7 @@ write_copy() {
 check() {
     local copy_mode="$1" file="$2" example="$3"
     local listed="$newline" paths="$newline" kept=""
-    local line name value chunk newlines n i why copy out="" unlisted="" drop
+    local line name value chunk newlines n i why copy out="" unlisted="" drop warned=""
     local -a reasons=()
 
     note() { [ -n "${reasons[$1]:-}" ] || reasons[$1]="$2"; }
@@ -177,6 +182,9 @@ check() {
                 fi
             elif ! [[ $value =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
+            elif [[ $value =~ $make_value_re ]] && [ -n "${BASH_REMATCH[3]}" ] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
+                # Not refused, as such files work today; make keeps the blanks.
+                warned="$warned${warned:+; }line $n ($name)"
             fi
         elif [[ $line =~ $operator_re ]]; then
             note "$n" "only a plain = is allowed"
@@ -187,6 +195,9 @@ check() {
         if [ -n "$drop" ]; then kept="$kept$newline"; else kept="$kept$line$newline"; fi
     done < "$file"
 
+    if [ -n "$warned" ]; then
+        echo "warning: these settings end in spaces before a # comment, which make keeps as part of the value; put each comment on its own line: $warned" >&2
+    fi
     if [ "${#reasons[@]}" = 0 ] && [ -z "$unlisted" ]; then
         echo OK
         return 0
@@ -272,7 +283,7 @@ selftest_marker_problems() {
 }
 
 self_test() {
-    local script root tmp out rc fails=0 hostile i
+    local script root tmp out rc fails=0 hostile i warn
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
@@ -284,7 +295,13 @@ self_test() {
     ok() { echo "  ok    $1"; }
     fail() { echo "  FAIL  $1"; fails=$((fails + 1)); }
     # run <env-file> [example]: check a file; sets out and rc.
-    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>&1)"; rc=$?; }
+    # Warnings go to stderr, so out holds only the verdict; warn holds stderr.
+    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>"$tmp/err")"; rc=$?; warn="$(cat "$tmp/err")"; }
+    # expect_warning <description> <exact warning, or "" for none>
+    expect_warning() {
+        if [ "$warn" = "$2" ]; then ok "$1"
+        else fail "$1"; echo "        got warning: $warn"; echo "        want: $2"; fi
+    }
     # expect <description> <exact output>: also wants exit 1 for a refusal.
     expect() {
         local want_rc=1
@@ -399,6 +416,26 @@ EOF
         'ROOT=/a/b \# c' 'PLAIN=abc    # a comment' 'PLAIN=abc   ' 'OTHER= v  #' > "$tmp/env"
     run "$tmp/env"
     expect "inner spaces, a comment with no space before it, an empty value with spaces, an escaped \\#, and plain values with spaces at the end are accepted" OK
+    printf 'PLAIN=4SECRET   # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a non-path value with spaces before a comment is accepted" OK
+    local wprefix="warning: these settings end in spaces before a # comment, which make keeps as part of the value; put each comment on its own line:"
+    expect_warning "a non-path value with spaces before a comment is warned about, by line and name" "$wprefix line 1 (PLAIN)"
+    if grep -q SECRET <<<"$warn"; then fail "the warning printed a value"; else ok "the warning printed no value"; fi
+    printf 'PLAIN=4 # c\nOTHER=v  #\nPLAIN=4   # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect_warning "each such line is listed" "$wprefix line 1 (PLAIN); line 2 (OTHER); line 3 (PLAIN)"
+    printf '%s\n' 'PLAIN=4# c' 'PLAIN=4   ' 'PLAIN=   # c' 'PLAIN=' 'PLAIN=a #' 'ROOT=/a/b \# c' 'ROOT=/a/b# c' \
+        '# PLAIN=4   # c' 'NEW_X=4   # c' > "$tmp/env"
+    sed -i.bak 's/^PLAIN=a #$/PLAIN=a# c/' "$tmp/env"
+    run "$tmp/env"
+    expect "no-warning fixtures are accepted" "UNLISTED line 9 (NEW_X)"
+    expect_warning "no warning for no blanks, blanks at the end of the line, an empty value, an escaped \\#, a comment line or an unlisted name" ""
+    printf 'ROOT=/SECRET/b   # c\nPLAIN=4   # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a path value with spaces before a comment is still refused, and the warning is not given for it" "line 1 ($spc)"
+    expect_warning "the refusal comes with the warning for the other line only" "$wprefix line 2 (PLAIN)"
+    no_secret "path value with spaces before a comment, next to a warning"
     printf 'PLAIN=a\nNEW_ROOT=/SECRET/b    # c\nNEW_ROOT2=/SECRET/b   \n' > "$tmp/env"
     run "$tmp/env"
     expect "unlisted names with spaces at the end are reported, not refused, as make leaves them out" "UNLISTED line 2 (NEW_ROOT); line 3 (NEW_ROOT2)"
@@ -406,9 +443,11 @@ EOF
     echo ".env.local.example:"
     run "$root/.env.local.example" "$root/.env.local.example"
     expect "the example itself passes" OK
+    expect_warning "the example itself gives no warning" ""
     sed 's/^#[[:blank:]]*\([A-Za-z_][A-Za-z0-9_]*=\)/\1/' "$root/.env.local.example" > "$tmp/env"
     run "$tmp/env" "$root/.env.local.example"
     expect "the example with every setting uncommented, values and comments kept, passes" OK
+    expect_warning "the example with every setting uncommented gives no warning" ""
     sed -n 's/^#[[:blank:]]*\([A-Za-z_][A-Za-z0-9_]*=\).*/\1/p' "$root/.env.local.example" > "$tmp/env"
     if [ -s "$tmp/env" ]; then ok "the example lists settings"; else fail "the example lists settings"; fi
     run "$tmp/env" "$root/.env.local.example"
