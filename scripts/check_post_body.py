@@ -546,6 +546,11 @@ def hook_self_test() -> tuple[list[str], int]:
             ("elif and until", f"if false; then :; elif gh issue comment 3 -F {g}; then :; fi; "
              f"until gh pr comment 1 -F {g}; do :; done", [J("good.md", "comment"), J("good.md", "comment")]),
             ("ksh -c", f"ksh -c 'gh issue comment 3 -F {g}'", [J("good.md", "comment")]),
+            ("line continuation on a post the parser reads", f"gh issue comment 3 \\\n  --body-file {g}",
+             [J("good.md", "comment")]),
+            ("heredoc to bash without a gh post", "bash <<'EOF'\necho hi\ngh pr view 3\nEOF", []),
+            ("heredoc to a bash script", "bash script.sh <<'EOF'\ngh pr comment 1 --body hi\nEOF", []),
+            ("heredoc with a gh post to cat", f"cat > {t / 'y.md'} <<'EOF'\ngh pr comment 1 --body hi\nEOF", []),
         )
         for label, command, want in allow:
             code, err = decide(command or "anything", tool="Read" if command is None else "Bash")
@@ -582,6 +587,16 @@ def hook_self_test() -> tuple[list[str], int]:
             ("gh in a variable", "$GH issue comment 3 --body hi", "could not match"),
             ("gh behind an unknown wrapper", "watch -n 5 gh pr comment 1 --body hi", "could not match"),
             ("gh post text in a quoted argument (fails closed)", "echo 'gh pr comment 1 --body x'", "could not match"),
+            ("line continuation after $GH", "$GH pr comment 1 \\\n  --body hi", "could not match"),
+            ("line continuation behind an unknown wrapper", "op run -- gh pr comment 1 \\\n  --body hi", "could not match"),
+            ("2>&1 before the flag", "$GH issue comment 3 2>&1 --body hi", "could not match"),
+            (">&2 before the flag", "$GH issue comment 3 >&2 --body hi", "could not match"),
+            ("heredoc with a gh post to bash", "bash <<'EOF'\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("heredoc with a gh post to sh -s", f"sh -s <<EOF\ngh issue comment 3 -F {g}\nEOF", "runs a heredoc or here-string"),
+            ("here-string with a gh post to bash", "bash <<< \"gh pr comment 1 --body hi\"", "runs a heredoc or here-string"),
+            ("heredoc with a gh post piped to bash", "cat <<'EOF' | bash\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("file written by perl -pi", f"perl -pi -e 's/a/b/' {g} && gh issue comment 3 -F {g}", "same command"),
+            ("file written by perl -i.bak", f"perl -i.bak -pe 's/a/b/' {g} && gh issue comment 3 -F {g}", "same command"),
             ("unparsable posting command", "gh issue comment 3 --body-file 'unclosed", "could not parse"),
         )
         for label, command, needle in block:
