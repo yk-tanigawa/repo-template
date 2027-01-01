@@ -128,6 +128,23 @@ The check catches unfinished work; review catches wrong work. Scale the review t
 
 When a deliverable fails review, re-delegate it with a sharper prompt or escalate it to a more capable agent, and record which in the tasks file. Do not relay unverified work as done. Report it as unconfirmed, following "Reporting What Was Done" in `docs/integrity.md`.
 
+### Departures From a Written Rule
+
+A written rule is an instruction in `AGENTS.md` or in a doc it routes to that is stated as a requirement: a "must", "do not", "always", or "never", or a plain imperative. Examples are the rule in `AGENTS.md` against machine-local absolute paths in tracked files, and the status word on the first line of each progress comment ("Status Words" in `docs/issue-comments.md`). Guidance stated as a preference or a default, such as "prefer", "avoid", "usually", or a default that a project may override, is not a written rule in this sense.
+
+A departure from a written rule is not a judgment call for the manager or a subagent, however small or easy to reverse it is. The author can bring the work into line with the rule, which needs no decision. Otherwise the departure waits for the person, who decides one of two ways:
+
+- **Allow it once,** for this change or this text only. The allowance is recorded in the pull request description and in the report or comment that records the review, with the rule's section, the departure, and the person's decision, so that a later review of the same pull request does not report it again.
+- **Change the rule.** A lasting allowance is a change to the rule: the exception or the new wording goes into the rule's own doc section, in the same pull request or in one that merges first, following "One Source for Each Instruction" in `docs/agent-instructions.md`.
+
+Until then, the departure blocks the merge of a change that carries it. Text that never merges, such as an issue or pull request comment, a tasks file, or a handoff, is fixed before it is posted or relied on, or edited in place once posted ("Editing a Comment From the Command Line" in `docs/issue-comments.md`). A departure in such text that the author wants to keep goes to the person before the text is posted.
+
+A subagent whose task would need a departure stops and reports it to the manager, with the rule's section and its recommendation, as "The Manager Model" describes.
+
+Every review in the list in "Review in Proportion to the Risk", from the manager's review of a sample to an independent second review, marks each departure as such, separate from findings on taste, and names the doc section of the rule it breaks. Taste covers what no written rule settles: a preference or a default as described above, or a choice between two clear wordings. Before reporting, the reviewer reads the allowances already recorded for the pull request and does not report those again. In the terms of "Review Findings" in `docs/issue-comments.md`, a departure that the change or text introduces is required, never FYI only. A departure already present in text the change did not touch is FYI only and does not block. The manager does not relay work with an open departure as done: it sends the work back to be fixed, or asks the person to decide, with the rule, the departure, and its recommendation.
+
+The `process-check` skill (`.claude/skills/process-check/SKILL.md`) gives the order of such a review for process text. Run it before posting a pull request description or an issue or pull request comment, and again as part of the review before a merge. It can also check a tasks file or a handoff. The skill is a checklist that someone runs at these points; nothing runs it automatically. Departures from the same rule that keep reaching review point to a rule with no enforcer ("When to Automate" in `docs/automation-guide.md`).
+
 ### Outward-Facing Actions
 
 A subagent stops before any action that others can see and the person has not approved, such as pushing a branch, opening or merging a pull request, filing an issue, posting a comment, or publishing a page. It leaves the work ready, for example as a local commit, and reports the action it would take next.

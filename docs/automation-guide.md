@@ -23,6 +23,8 @@ Consider automation when:
 
 Not every task needs a large framework. A short script plus a `make` target is often enough.
 
+To find where checks are missing, scan the docs for checkable rules, those that a script or a reviewer could confirm from the changed text or the diff, and mark which ones have an enforcer: a `make` target, a test, or a reviewer skill that a doc says when to run. Rules with no enforcer often sit in text that no check reads, such as pull request descriptions, issue comments, and tasks files. Departures from a written rule that reach review ("Departures From a Written Rule" in `docs/manager-agent.md`) show which of these rules to check first.
+
 ## Preferred Forms
 
 Use the lightest durable mechanism that fits the task:
