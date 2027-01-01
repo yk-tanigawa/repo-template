@@ -389,6 +389,15 @@ def stems(text):
     return [stem(w) for w in re.findall(r"[a-z0-9]+", text) if len(w) > 1 and w not in STOPWORDS]
 
 
+# Code spans, Markdown link targets, and file names or paths with an extension.
+CODE_OR_PATH_RE = re.compile(r"`[^`\n]*`|\]\([^)\s]*\)|[\w./-]+\.[A-Za-z][\w-]*")
+
+
+def prose_stems(text):
+    """Distinct stems of text outside code spans, link targets and file paths."""
+    return set(stems(CODE_OR_PATH_RE.sub(" ", text)))
+
+
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?:\*\*)?\s+(?=[A-Z`\"*(\[])")
 
 
@@ -686,14 +695,15 @@ class Checker:
             for w in st:
                 self.postings[w].append(i)
         self.sent_norm = [math.sqrt(sum(self.sent_idf[w] ** 2 for w in st)) for *_rest, st in self.sentences]
+        self.sent_prose = [len(prose_stems(text)) for _rel, _line, text, _st in self.sentences]
 
-    def candidates(self, text):
-        """Canonical sentences sharing words with text: list of (coverage, cosine, shared, index).
+    def candidates(self, unit):
+        """Canonical sentences sharing words with the stem set unit: list of
+        (coverage, cosine, shared, index).
 
-        Coverage is the share of the text's inverse-document-frequency (IDF)
+        Coverage is the share of the unit's inverse-document-frequency (IDF)
         weight found in the sentence; cosine is the IDF-weighted cosine of the
         two word sets."""
-        unit = set(stems(text))
         total = sum(self.sent_idf[w] for w in unit)
         norm_u = math.sqrt(sum(self.sent_idf[w] ** 2 for w in unit))
         if not unit or total == 0:
@@ -718,17 +728,22 @@ class Checker:
         """Match text against the canonical sentences; return (check, detail) or
         None. A check in skip is not reported, so the other one can be.
 
-        Both sentences need rule_min_words distinct words: a short canonical
-        sentence, such as a bullet that is only a file name, would otherwise
-        match any sentence that names the file, with a score that moves as
-        unrelated docs change the word weights."""
+        The canonical sentence needs rule_min_words distinct words outside code
+        spans and file paths, for both checks, and so does text for restated: a
+        bullet that is only a file name or a command would otherwise match any
+        sentence that names it, with a score that moves as unrelated docs
+        change the word weights."""
         min_words = self.th["rule_min_words"]
         best_cos, best_rule = None, None
         for s in split_sentences(text) or [text]:
-            if len(set(stems(s))) < min_words:
+            unit = stems(s)
+            if len(unit) < min_words:
                 continue
-            for cov, cos, shared, i in self.candidates(s):
-                if len(self.sentences[i][3]) >= min_words and (best_cos is None or cos > best_cos[0]):
+            prose = len(prose_stems(s)) >= min_words
+            for cov, cos, shared, i in self.candidates(set(unit)):
+                if self.sent_prose[i] < min_words:
+                    continue
+                if prose and (best_cos is None or cos > best_cos[0]):
                     best_cos = (cos, i, s)
                 if (is_rule_like(s) and cov >= self.th["rule_coverage"]
                         and cos >= self.th["rule_min_cosine"]
@@ -747,7 +762,7 @@ class Checker:
         """The canonical sentence closest to text by cosine, as a hint, or None."""
         best = None
         for s in split_sentences(text) or [text]:
-            for _cov, cos, _sh, i in self.candidates(s):
+            for _cov, cos, _sh, i in self.candidates(set(stems(s))):
                 if best is None or cos > best[0]:
                     best = (cos, i)
         return best
@@ -1364,27 +1379,35 @@ def run_edge_tests(tmp, expect):
     expect(any(c == "link" and "ext/SKILL.md:3" in w for c, w, _m in strict),
            "without links.external_paths, a broken pointer into a clone is link")
 
-    # restated: a canonical bullet that is only a file name. "Read" and
-    # "notes" are in many canonical sentences and weigh little, so before
-    # the minimum of distinct words on both sides these pairs scored over 95%.
+    # restated and rule: canonical bullets that are only a file name, a path
+    # or a code span. "Read", "notes", "Run" and "now" are in many canonical
+    # sentences and weigh little, so before the minimum of words outside code
+    # and paths each pair below scored over 90% as restated or as a rule.
     names = os.path.join(tmp, "names")
     write_tree(names, {
         "README.md": "# Readme\n",
-        "docs/review.md": "# Review\n\n- `README.md`\n\nRead the notes first. Read the notes daily. Read each reply in full. "
-                          "Read the notes before the meeting. Read the release notes in the wiki before each deploy.\n",
+        "docs/review.md": "# Review\n\n- `README.md`\n- `tools/release-notes.md`\n- `make check-ssot`\n\n"
+                          "Read the notes first. Read the notes daily. Read each reply in full. Read the notes before the meeting. "
+                          "Run the tests now. Run the linter now. Read the release notes in the wiki before each deploy.\n",
         "AGENTS.md": "# Agents\n\nRead [README.md](README.md).\n\nRead the notes in [README.md](README.md).\n\n"
+                     "Read the release notes in [tools/release-notes.md](tools/release-notes.md).\n\n"
+                     "Run make check-ssot now.\n\n"
                      "Read the release notes in the wiki before every deploy.\n",
     })
     names_findings = Checker(names, load_config(None), None).run()
 
-    def names_restated(where):
-        return any(c == "restated" and where in w for c, w, _m in names_findings)
+    def names_hit(check, where):
+        return any(c == check and where in w for c, w, _m in names_findings)
 
-    expect(not names_restated("AGENTS.md:3"),
-           "negative control: a sentence with five words but three distinct ones is too short for restated")
-    expect(not names_restated("AGENTS.md:5"),
+    expect(not names_hit("restated", "AGENTS.md:3"),
            "negative control: a canonical bullet that is only a file name is not restated by a sentence that names the file")
-    expect(names_restated("AGENTS.md:7"), "a pointer sentence nearly the same as a canonical sentence is still restated")
+    expect(not names_hit("restated", "AGENTS.md:5"),
+           "negative control: nor by a longer sentence that names the file")
+    expect(not names_hit("restated", "AGENTS.md:7") and not names_hit("rule", "AGENTS.md:7"),
+           "negative control: a canonical bullet that is only a path whose name has words is neither restated nor a rule")
+    expect(not names_hit("restated", "AGENTS.md:9") and not names_hit("rule", "AGENTS.md:9"),
+           "negative control: a canonical bullet that is only a code span is neither restated nor a rule")
+    expect(names_hit("restated", "AGENTS.md:11"), "a pointer sentence nearly the same as a canonical sentence is still restated")
 
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
