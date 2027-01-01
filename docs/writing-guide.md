@@ -154,7 +154,7 @@ If a placeholder requires a decision, document the question in `docs/project-spe
 
 ## Pull Request Descriptions
 
-A pull request description is hard to find once the pull request merges, so every major topic in it is also documented in a tracked file. Write the body as a map from each topic to the file that holds it. Before opening the pull request, check each substantive claim in the body against a tracked file, and when the documentation is missing, add it first.
+A pull request description is hard to find once the pull request merges, so every major topic in it is also documented in a tracked file. Write the body as a map from each topic to the file that holds it. Before opening the pull request, check each substantive claim in the body against a tracked file, and when the documentation is missing, add it first. A record that concerns this change only, such as a departure from a rule that the person allowed once ("Departures From a Written Rule" in `docs/manager-agent.md`), needs no tracked home beyond the pull request.
 
 ## Check Before Publishing
 
@@ -167,3 +167,4 @@ Before publishing documentation changes, check:
 - The text does not assume private local paths or hidden context.
 - The text and commit message follow "References Involving a Private Repository".
 - The relevant validation step has been run or the reason for skipping it is recorded.
+- A pull request description or an issue or pull request comment has had the process check that "Departures From a Written Rule" in `docs/manager-agent.md` describes.
