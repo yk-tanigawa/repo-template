@@ -52,7 +52,11 @@
 # to the previous one is not read again, and only new jobs' scripts are read.
 # GIT_CLEANUP_SCHEDULER=slurm|sge|none overrides the scheduler detection,
 # GIT_CLEANUP_PROC_ROOT the /proc it reads, and GIT_CLEANUP_DEBUG=1 prints
-# what the job check reads (the self-test uses all three).
+# what the job check reads (the self-test uses all three). The detection
+# (auto) takes Slurm when squeue is on PATH, else Grid Engine when qstat is.
+# A qstat that is not Grid Engine, such as that of PBS or Torque, does not
+# print Grid Engine's job list, so every clean, merged worktree is kept, with
+# a note that names GIT_CLEANUP_SCHEDULER=none, which turns the check off.
 #
 # Leftover directories: directories directly under
 # <main worktree>/.claude/worktrees/ that git does not list as worktrees, such
@@ -150,7 +154,7 @@ contains_line() { grep -qxF -- "$2" <<<"$1"; }
 # and a job list identical to the previous one is not read again, unless a
 # job on it was said to have ended (job_list_ended=1): that job is asked
 # about again, in case the answer was wrong.
-sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why=""
+sched="" sched_cmd="" sched_user="" job_ids="" job_cache="" job_query_failed=0 job_fail_why="" job_fail_hint="" job_not_sge=0
 job_labels="" job_tasks=0 job_arrays=0 job_array_tasks=0 job_list_prev="" job_list_ok=0 job_list_ended=0
 recent_minutes=60
 # Processes: proc_state is ok, none (no /proc, as on macOS) or failed.
@@ -186,16 +190,20 @@ cat_small() {
     fi
 }
 
+# Print the first line that is not blank of file $1, or of standard input
+# without $1; nothing when there is none.
+first_line() { grep -m 1 '[^[:space:]]' "$@" 2>/dev/null || true; }
+
 # Mark the job list as unreadable, with the reason $1, so that no worktree is
-# deleted blind.
-jobs_failed() { job_query_failed=1 job_fail_why="$1" job_list_ok=0; }
+# deleted blind. job_fail_hint says what to do about it on a KEEP line.
+jobs_failed() { job_query_failed=1 job_fail_why="$1" job_fail_hint="rerun when it works" job_list_ok=0; }
 
 # Read the job list again, and the details of any job not seen before. When
 # the list is the same as last time, nothing else is read. On a failed or
 # unexpected answer, set job_query_failed (with job_fail_why).
 refresh_jobs() {
-    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups tot seen_arr ended=0 err="$job_cache/sched.err"
-    job_query_failed=0 job_fail_why=""
+    local id ids raw f wd cmd bad line wdir n a arr key name k prev groups tot seen_arr why ended=0 err="$job_cache/sched.err"
+    job_query_failed=0 job_fail_why="" job_fail_hint="" job_not_sge=0
     case "$sched" in
         slurm)
             # One call for every job: %A the job id (an array task's own id),
@@ -294,15 +302,19 @@ refresh_jobs() {
             done <<<"$groups" ;;
         sge)
             if ! ids="$(qstat -u "$sched_user" 2>"$err")"; then
-                jobs_failed "qstat failed: $(head -n 1 "$err")"; return 0
+                jobs_failed "qstat failed: $(first_line "$err")"; return 0
             fi
             # With jobs, Grid Engine's list starts with a job-ID header line.
             # Anything else, such as the usage line of a site's qstat wrapper
-            # that is not Grid Engine, is not a job list.
+            # or the "Job ID" list of PBS or Torque (whose first line is
+            # blank), is not a Grid Engine job list. Rerunning will not help
+            # there, so the note names the setting that turns the check off.
             if [ -n "$ids" ]; then
                 case "$(head -n 1 <<<"$ids")" in
                     *job-ID*) ;;
-                    *) jobs_failed "qstat -u printed something that is not a job list: $(head -n 1 <<<"$ids")"; return 0 ;;
+                    *) jobs_failed "qstat -u printed something that is not a Grid Engine job list: $(first_line <<<"$ids")"
+                       job_fail_hint="set GIT_CLEANUP_SCHEDULER=none if this qstat is not Grid Engine" job_not_sge=1
+                       return 0 ;;
                 esac
             fi
             raw="$ids"
@@ -325,11 +337,18 @@ refresh_jobs() {
                 debug "reading the job text of $id"
                 # cwd:, script_file: and the script file.
                 if ! qstat -j "$id" > "$f.tmp" 2>"$err"; then
-                    rm -f "$f.tmp"
                     # A job that ended since `qstat -u` is no longer in use.
                     # It is not cached, so the next check asks about it again.
-                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then ended=1; continue; fi
-                    jobs_failed "qstat -j $id failed: $(head -n 1 "$err")"; return 0
+                    # Grid Engine versions differ in which stream they say so
+                    # on, so both are searched, and the reason for any other
+                    # failure falls back to standard output.
+                    if grep -qi 'do not exist' "$err" "$f.tmp" 2>/dev/null; then
+                        rm -f "$f.tmp"; ended=1; continue
+                    fi
+                    why="$(first_line "$err")"
+                    [ -n "$why" ] || why="$(first_line "$f.tmp")"
+                    rm -f "$f.tmp"
+                    jobs_failed "qstat -j $id failed: $why"; return 0
                 fi
                 cmd="$(awk -F': *' '$1 == "script_file" { print $2; exit }' "$f.tmp")"
                 case "$cmd" in
@@ -601,7 +620,7 @@ recent_age() {
 in_use_reason() {
     local why age
     if [ "$job_query_failed" = 1 ]; then
-        echo "could not list your batch jobs ($job_fail_why); rerun when it works"
+        echo "could not list your batch jobs ($job_fail_why); $job_fail_hint"
     elif [ "$proc_state" = failed ]; then
         echo "could not list your processes ($proc_fail_why)"
     elif why="$(job_using "$1")"; then
@@ -869,6 +888,10 @@ cleanup() {
         echo "  note: no batch scheduler command (squeue, or a Grid Engine qstat) found; worktrees were not checked for jobs using them."
     elif [ "$job_query_failed" = 1 ]; then
         echo "  note: listing your batch jobs failed ($job_fail_why); clean, merged worktrees are kept."
+        if [ "$job_not_sge" = 1 ]; then
+            echo "  note: this qstat does not look like Grid Engine. If the cluster runs another scheduler, such as PBS or Torque," \
+                 "set GIT_CLEANUP_SCHEDULER=none, which turns the batch-job check off (\"Git Housekeeping\" in docs/local-development.md)."
+        fi
     else
         line="  batch jobs: $job_tasks running or pending job(s) of $sched_user checked with $sched_cmd"
         if [ "$job_arrays" -gt 0 ]; then
@@ -1411,7 +1434,7 @@ EOF
 
     echo "in use: qstat prints something that is not a job list:"
     out="$(PATH="$tmp/bin-wrap:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
-    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(qstat -u printed something that is not a job list: usage: qstat'
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-old  .*could not list your batch jobs \(qstat -u printed something that is not a Grid Engine job list: usage: qstat'
 
     echo "in use: processes:"
     if [ -r "/proc/$$/cmdline" ]; then
@@ -1652,6 +1675,58 @@ EOF
     for w in wt-sge-free1 wt-sge-free2; do
         if [ -d "$tmp/$w" ]; then echo "  FAIL  $w should be removed"; fails=$((fails + 1)); else echo "  ok    $w removed"; fi
     done
+
+    # bin-sge3: job 900 is listed, and `qstat -j 900` says on standard
+    # output, not standard error, that it does not exist. With
+    # STUB_QSTAT=fail, job 901 is listed too, and `qstat -j 901` fails with
+    # its message on standard output. bin-pbs: a PBS/Torque qstat, whose
+    # list starts with a blank line and has a "Job ID" header. wt-sge-out is
+    # a clean, merged worktree that no job uses.
+    (
+        set -e
+        git -C "$tmp/work" worktree add -q --detach "$tmp/wt-sge-out" main
+        mkdir -p "$tmp/bin-sge3" "$tmp/bin-pbs"
+        cat > "$tmp/bin-sge3/qstat" <<'EOF'
+#!/bin/sh
+if [ "$1" = -u ]; then
+    printf 'job-ID  prior  name  user  state\n------------------------------\n    900 0.5 a u r\n'
+    if [ "${STUB_QSTAT:-}" = fail ]; then printf '    901 0.5 b u r\n'; fi
+elif [ "$1" = -j ] && [ "$2" = 900 ]; then
+    printf 'Following jobs do not exist: \n900\n'
+    exit 1
+else
+    printf 'error: unable to contact qmaster\n'
+    exit 1
+fi
+EOF
+        cat > "$tmp/bin-pbs/qstat" <<'EOF'
+#!/bin/sh
+printf '\nJob ID                    Name             User            Time Use S Queue\n'
+printf '%s\n' '------------------------- ---------------- --------------- -------- - -----'
+printf '1234.server               job1             u               00:00:01 R batch\n'
+EOF
+        chmod +x "$tmp/bin-sge3/qstat" "$tmp/bin-pbs/qstat"
+        backdate "$tmp/wt-sge-out" "$tmp/work/.git/worktrees/wt-sge-out"
+    ) || { echo "FAIL: could not build the qstat output fixture"; return 1; }
+
+    echo "in use: stub Grid Engine, qstat -j reports an ended job on standard output:"
+    out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "the job counts as ended" 'batch jobs: 0 running or pending job\(s\) of .* checked with qstat'
+    expect "its worktree is deleted" 'DELETE  .*/wt-sge-out  \[\(detached\)\] clean, all commits in origin/main$'
+    out="$(PATH="$tmp/bin-sge3:$PATH" GIT_CLEANUP_SCHEDULER=sge STUB_QSTAT=fail bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "a failing qstat -j is reported with its standard output" 'note: listing your batch jobs failed \(qstat -j 901 failed: error: unable to contact qmaster\)'
+    expect "clean, merged worktrees are kept" 'KEEP    .*/wt-sge-out  .*could not list your batch jobs'
+
+    echo "in use: a qstat that is not Grid Engine (PBS/Torque output):"
+    out="$(PATH="$tmp/bin-pbs:$PATH" GIT_CLEANUP_SCHEDULER=sge bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "the reason is the first line that is not blank" 'note: listing your batch jobs failed \(qstat -u printed something that is not a Grid Engine job list: Job ID '
+    expect "the note says qstat does not look like Grid Engine and names GIT_CLEANUP_SCHEDULER=none" '^  note: this qstat does not look like Grid Engine\. .*set GIT_CLEANUP_SCHEDULER=none'
+    expect "clean, merged worktrees are kept, pointing at the setting" 'KEEP    .*/wt-sge-out  .*could not list your batch jobs \(.*\); set GIT_CLEANUP_SCHEDULER=none if this qstat is not Grid Engine$'
+    if grep -qE 'wt-sge-out .*rerun when it works' <<<"$out"; then
+        echo "  FAIL  the KEEP line still says to rerun"; fails=$((fails + 1))
+    else
+        echo "  ok    the KEEP line does not say to rerun"
+    fi
 
     # A stub git in front of the real one. For a worktree named wt-fail-*,
     # `git worktree remove` unregisters and deletes it, puts its files and a
