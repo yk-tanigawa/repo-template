@@ -35,7 +35,7 @@ override ENV_LOCAL_GUARD_DIR := $(or $(shell f=$(call shq,$(MAKEFILE_LIST)); whi
 endif
 override ENV_LOCAL_GUARD_HASH := \#
 ifneq (,$(wildcard .env.local))
-override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
+override ENV_LOCAL_GUARD_OUT := $(shell env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),1) /bin/bash $(call shq,$(ENV_LOCAL_GUARD_DIR)scripts/check_env_local.sh) --copy .env.local $(call shq,$(ENV_LOCAL_GUARD_DIR).env.local.example))
 ifeq (,$(ENV_LOCAL_GUARD_OUT))
 $(error .env.local was not checked: scripts/check_env_local.sh is missing or broken, as it printed nothing)
 endif

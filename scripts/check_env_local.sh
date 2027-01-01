@@ -45,12 +45,18 @@
 #   includes that copy and deletes it.
 # - line N (reason); line M (reason): lines that are refused.
 #
+# Warnings go to stderr, apart from that line: a non-path value that ends in
+# spaces, before a # comment or at the end of the line, is accepted, and
+# reported as `warning: ... line N (NAME)`, because make keeps those spaces in
+# the value. Comments belong on their own line. ENV_LOCAL_QUIET=1 skips the
+# warning; Makefile sets it in a recursive make, so it prints once.
+#
 # Exit status: 0 for OK and UNLISTED, 1 otherwise, 2 on a usage error.
 
 set -uo pipefail
 export LC_ALL=C
 
-usage() { sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; }
 
 assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
 operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
@@ -105,7 +111,7 @@ write_copy() {
 check() {
     local copy_mode="$1" file="$2" example="$3"
     local listed="$newline" paths="$newline" kept=""
-    local line name value chunk newlines n i why copy out="" unlisted="" drop
+    local line name value chunk newlines n i why copy out="" unlisted="" drop warned=""
     local -a reasons=()
 
     note() { [ -n "${reasons[$1]:-}" ] || reasons[$1]="$2"; }
@@ -177,6 +183,10 @@ check() {
                 fi
             elif ! [[ $value =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
+            elif [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
+                # Not refused, as such files work today; make keeps the
+                # blanks, before a comment or at the end of the line.
+                warned="$warned${warned:+; }line $n ($name)"
             fi
         elif [[ $line =~ $operator_re ]]; then
             note "$n" "only a plain = is allowed"
@@ -187,6 +197,11 @@ check() {
         if [ -n "$drop" ]; then kept="$kept$newline"; else kept="$kept$line$newline"; fi
     done < "$file"
 
+    # ENV_LOCAL_QUIET=1, set by Makefile in a recursive make, skips the
+    # warning so it prints once.
+    if [ -n "$warned" ] && [ "${ENV_LOCAL_QUIET:-}" != 1 ]; then
+        echo "warning: .env.local has values that end in spaces, which make keeps as part of the value, so a number or name can fail in a recipe. Delete the spaces, and put each comment on its own line, not after the value; see \"The .env.local Format\" in docs/local-development.md: $warned" >&2
+    fi
     if [ "${#reasons[@]}" = 0 ] && [ -z "$unlisted" ]; then
         echo OK
         return 0
@@ -272,7 +287,7 @@ selftest_marker_problems() {
 }
 
 self_test() {
-    local script root tmp out rc fails=0 hostile i
+    local script root tmp out rc fails=0 hostile i warn n
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
@@ -284,7 +299,13 @@ self_test() {
     ok() { echo "  ok    $1"; }
     fail() { echo "  FAIL  $1"; fails=$((fails + 1)); }
     # run <env-file> [example]: check a file; sets out and rc.
-    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>&1)"; rc=$?; }
+    # Warnings go to stderr, so out holds only the verdict; warn holds stderr.
+    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>"$tmp/err")"; rc=$?; warn="$(cat "$tmp/err")"; }
+    # expect_warning <description> <exact warning, or "" for none>
+    expect_warning() {
+        if [ "$warn" = "$2" ]; then ok "$1"
+        else fail "$1"; echo "        got warning: $warn"; echo "        want: $2"; fi
+    }
     # expect <description> <exact output>: also wants exit 1 for a refusal.
     expect() {
         local want_rc=1
@@ -293,7 +314,7 @@ self_test() {
         else fail "$1"; echo "        got (exit $rc): $out"; echo "        want: $2"; fi
     }
     no_secret() {
-        if grep -q SECRET <<<"$out"; then fail "$1: a value was printed"; else ok "$1: no value printed"; fi
+        if grep -q SECRET <<<"$out$newline$warn"; then fail "$1: a value was printed"; else ok "$1: no value printed"; fi
     }
 
     cat > "$tmp/example" <<'EOF'
@@ -399,6 +420,32 @@ EOF
         'ROOT=/a/b \# c' 'PLAIN=abc    # a comment' 'PLAIN=abc   ' 'OTHER= v  #' > "$tmp/env"
     run "$tmp/env"
     expect "inner spaces, a comment with no space before it, an empty value with spaces, an escaped \\#, and plain values with spaces at the end are accepted" OK
+    printf 'PLAIN=4SECRET   # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a non-path value with spaces before a comment is accepted" OK
+    local wprefix="warning: .env.local has values that end in spaces, which make keeps as part of the value, so a number or name can fail in a recipe. Delete the spaces, and put each comment on its own line, not after the value; see \"The .env.local Format\" in docs/local-development.md:"
+    expect_warning "a non-path value with spaces before a comment is warned about, by line and name" "$wprefix line 1 (PLAIN)"
+    if grep -q SECRET <<<"$warn"; then fail "the warning printed a value"; else ok "the warning printed no value"; fi
+    printf 'PLAIN=4 # c\nOTHER=v  #\nPLAIN=4   # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect_warning "each such line is listed" "$wprefix line 1 (PLAIN); line 2 (OTHER); line 3 (PLAIN)"
+    printf '%s\n' 'PLAIN=4# c' 'PLAIN=   # c' 'PLAIN=' 'PLAIN=   ' 'PLAIN=a# c' 'ROOT=/a/b \# c' 'ROOT=/a/b# c' \
+        '# PLAIN=4   # c' 'NEW_X=4   # c' > "$tmp/env"
+    run "$tmp/env"
+    expect "no-warning fixtures are accepted" "UNLISTED line 9 (NEW_X)"
+    expect_warning "no warning for no blanks, an empty value, an escaped \\#, a comment line or an unlisted name" ""
+    printf 'PLAIN=4SECRET   \nOTHER=v  \n' > "$tmp/env"
+    run "$tmp/env"
+    expect "non-path values with spaces at the end of the line are accepted" OK
+    expect_warning "spaces at the end of the line are warned about, by line and name" "$wprefix line 1 (PLAIN); line 2 (OTHER)"
+    no_secret "spaces at the end of a line"
+    out="$(ENV_LOCAL_QUIET=1 bash "$script" "$tmp/env" "$tmp/example" 2>&1)"
+    if [ "$out" = OK ]; then ok "ENV_LOCAL_QUIET=1 skips the warning"; else fail "ENV_LOCAL_QUIET=1 skips the warning"; echo "        got: $out"; fi
+    printf 'ROOT=/SECRET/b   # c\nPLAIN=4   # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a path value with spaces before a comment is still refused, and the warning is not given for it" "line 1 ($spc)"
+    expect_warning "the refusal comes with the warning for the other line only" "$wprefix line 2 (PLAIN)"
+    no_secret "path value with spaces before a comment, next to a warning"
     printf 'PLAIN=a\nNEW_ROOT=/SECRET/b    # c\nNEW_ROOT2=/SECRET/b   \n' > "$tmp/env"
     run "$tmp/env"
     expect "unlisted names with spaces at the end are reported, not refused, as make leaves them out" "UNLISTED line 2 (NEW_ROOT); line 3 (NEW_ROOT2)"
@@ -406,9 +453,11 @@ EOF
     echo ".env.local.example:"
     run "$root/.env.local.example" "$root/.env.local.example"
     expect "the example itself passes" OK
+    expect_warning "the example itself gives no warning" ""
     sed 's/^#[[:blank:]]*\([A-Za-z_][A-Za-z0-9_]*=\)/\1/' "$root/.env.local.example" > "$tmp/env"
     run "$tmp/env" "$root/.env.local.example"
     expect "the example with every setting uncommented, values and comments kept, passes" OK
+    expect_warning "the example with every setting uncommented gives no warning" ""
     sed -n 's/^#[[:blank:]]*\([A-Za-z_][A-Za-z0-9_]*=\).*/\1/p' "$root/.env.local.example" > "$tmp/env"
     if [ -s "$tmp/env" ]; then ok "the example lists settings"; else fail "the example lists settings"; fi
     run "$tmp/env" "$root/.env.local.example"
@@ -629,6 +678,13 @@ guard_make_tests() {
     else fail "make -n warns too and leaves the name out"; echo "        got (exit $rc): $out"; fi
     if [ -z "$(find "$tmp/mktmp" -name 'env_local.*')" ]; then ok "no copy is left in make's TMPDIR"
     else fail "no copy is left in make's TMPDIR"; fi
+    printf 'LINT_SKIP=ruff   # c\n' > "$mk/.env.local"
+    printf 'rec:\n\t@$(MAKE) --no-print-directory -f Makefile help >/dev/null\n' > "$mk/rec.mk"
+    out="$(mk -f Makefile -f rec.mk rec)"; rc=$?
+    n="$(grep -c 'warning: .env.local has values that end in spaces' <<<"$out")"
+    if [ "$rc" = 0 ] && [ "$n" = 1 ] && ! grep -q 'line 1 (LINT_SKIP)' <<<"$(grep -v 'warning: .env.local has values' <<<"$out")"; then
+        ok "make warns about spaces before a comment once, also when a recipe runs a recursive make"
+    else fail "make warns about spaces before a comment once, also when a recipe runs a recursive make"; echo "        got (exit $rc, $n warnings): $out"; fi
     if needs git-cleanup "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"; then
         printf 'GIT_CLEANUP_ARGS=--execute\n' > "$mk/.env.local"
         out="$(mk -n git-cleanup)"; rc=$?
