@@ -701,43 +701,80 @@ leftover_check() {
     return "$rc"
 }
 
-# Print the path of each "<blob>\t<path>" line of file $1 whose blob is in no
-# ref's history: no tree of a commit reachable from a ref under refs/ (tags
-# and refs/stash, the latest stash, included) or from the HEAD of any
-# worktree (git rev-list --all, which covers other worktrees' HEADs since
-# git 2.15). Indexes, older stashes and other reflog entries do not count, as
-# they are short-lived. $2 is a scratch directory. Return 1 when git rev-list
-# fails.
+# ---- blobs git holds ----
+# A blob is held when it is in the history of a ref or of a worktree's HEAD:
+# a tree of a commit reachable from a ref under refs/ (tags and refs/stash,
+# the latest stash, included) or from the HEAD of any worktree refers to it
+# (git rev-list --all, which covers other worktrees' HEADs since git 2.15).
+# Indexes, older stashes and other reflog entries do not count, as they are
+# short-lived.
 #
-# Two passes, so that the usual case stays cheap: first the trees at those
-# tips only (--no-walk), then, for the blobs not found there,
-# the whole history, as for a file that changed in main since the worktree
-# was cut. A blob no pass finds, such as one only `git add` wrote, costs the
-# full walk; one that is not in the object store at all never gets here.
+# Listing those objects walks the history, so the lists are made once and
+# kept for the run in the directory held_dir (the job cache): held.tips, the
+# trees and blobs in the trees at the tips (--no-walk), and held.all, those
+# of the whole history, made only when a blob is not in held.tips. They are
+# made again when the refs or a worktree's HEAD change, as --execute does
+# between its checks: held_fp holds what `git for-each-ref` and
+# `git rev-list --no-walk --all` printed when they were made.
+held_fp=""
+
+# Make held.$1 (tips or all) in directory $2 for the refs as they are now.
+# Return 1 with lo_reason set when git fails.
+held_make() {
+    local f="$2/held.$1" opt="" what="the trees at the tips"
+    [ -f "$f" ] && return 0
+    if [ "$1" = tips ]; then opt=--no-walk; else what="the whole history"; fi
+    debug "listing the objects in $what"
+    # Lines with a path are trees and blobs; commits have none.
+    # shellcheck disable=SC2086  # $opt is one word, or none
+    if ! git rev-list --objects $opt --all 2> "$2/held.err" \
+        | LC_ALL=C awk '{ i = index($0, " "); if (i) print substr($0, 1, i - 1) }' > "$f"; then
+        rm -f "$f"
+        lo_reason="the content check failed: git rev-list: $(head -n 1 "$2/held.err"); review by hand"
+        return 1
+    fi
+}
+
+# Print the "<blob>\t<path>" lines of file $1 whose blob held.$2 in directory
+# $3 does not list. awk keeps only the blobs asked about in memory, and reads
+# the whole list, so rev-list's output never meets a closed pipe.
+held_filter() {
+    LC_ALL=C awk '
+        NR == FNR {
+            t = index($0, "\t"); h[NR] = substr($0, 1, t - 1); l[NR] = $0
+            want[h[NR]] = 1; n = NR; next
+        }
+        $0 in want { got[$0] = 1 }
+        END { for (i = 1; i <= n; i++) if (!(h[i] in got)) print l[i] }
+    ' "$1" "$3/held.$2"
+}
+
+# Print the path of each "<blob>\t<path>" line of file $1 (not empty) whose
+# blob is not held. $2 is a scratch directory. Return 1 with lo_reason set
+# when git fails.
 lo_unheld() {
-    local w="$2" pass
-    cp "$1" "$w/unheld" || return 1
-    for pass in --no-walk ""; do
-        [ -s "$w/unheld" ] || break
-        # rev-list prints "<id>" or "<id> <path>" per object. awk reads all
-        # of it, so rev-list cannot die of SIGPIPE; a failing rev-list fails
-        # the pipeline under pipefail.
-        # shellcheck disable=SC2086  # $pass is one word, or none
-        if ! git rev-list --objects $pass --all 2> "$w/err" \
-            | LC_ALL=C awk '
-                NR == FNR {
-                    t = index($0, "\t"); h[NR] = substr($0, 1, t - 1); l[NR] = $0
-                    want[h[NR]] = 1; n = NR; next
-                }
-                { sub(/ .*/, ""); if ($0 in want) got[$0] = 1 }
-                END { for (i = 1; i <= n; i++) if (!(h[i] in got)) print l[i] }
-            ' "$w/unheld" - > "$w/unheld.next"; then
-            lo_reason="the content check failed: git rev-list: $(head -n 1 "$w/err"); review by hand"
-            return 1
-        fi
-        mv "$w/unheld.next" "$w/unheld" || return 1
-    done
-    cut -f 2- "$w/unheld"
+    local w="$2" d="${job_cache:-}" fp
+    # Without the job cache (not in a run), nothing is kept between calls.
+    if [ -z "$d" ] || [ ! -d "$d" ]; then d="$w" held_fp=""; fi
+    if ! fp="$( { git for-each-ref --format='%(objectname) %(refname)' && git rev-list --no-walk --all; } 2> "$w/err")"; then
+        lo_reason="the content check failed: could not read the refs: $(head -n 1 "$w/err"); review by hand"
+        return 1
+    fi
+    if [ "$fp" != "$held_fp" ]; then
+        if [ -n "$held_fp" ]; then debug "refs changed; the lists of objects git holds are made again"; fi
+        rm -f "$d/held.tips" "$d/held.all"
+        held_fp="$fp"
+    fi
+    if [ ! -f "$d/held.all" ]; then
+        held_make tips "$d" || { held_fp=""; return 1; }
+        held_filter "$1" tips "$d" > "$w/unheld" || return 1
+        [ -s "$w/unheld" ] || return 0
+        held_make all "$d" || { held_fp=""; return 1; }
+        held_filter "$w/unheld" all "$d" > "$w/unheld.all" || return 1
+    else
+        held_filter "$1" all "$d" > "$w/unheld.all" || return 1
+    fi
+    cut -f 2- "$w/unheld.all"
 }
 
 # leftover_check for directory $1, with scratch files in directory $2.
@@ -794,9 +831,15 @@ leftover_check_in() {
         # A file whose blob cat-file finds ("<its hash> blob") goes on to the
         # reachability check; anything else, including a line out of step,
         # is missing.
-        if ! paste -d '\t' "$w/hashes" "$w/checked" "$w/files" > "$w/joined" \
-            || ! awk -F '\t' '$2 != $1 " blob" { sub(/^[^\t]*\t[^\t]*\t/, ""); print }' "$w/joined" > "$w/missing" \
-            || ! awk -F '\t' '$2 == $1 " blob" { h = $1; sub(/^[^\t]*\t[^\t]*\t/, ""); print h "\t" $0 }' "$w/joined" > "$w/present"; then
+        # One awk writes both lists; the file names come in through the
+        # environment, as awk -v would expand backslashes in them.
+        : > "$w/missing"; : > "$w/present"
+        if ! paste -d '\t' "$w/hashes" "$w/checked" "$w/files" \
+            | M="$w/missing" P="$w/present" awk -F '\t' '
+                {
+                    h = $1; held = ($2 == $1 " blob"); sub(/^[^\t]*\t[^\t]*\t/, "")
+                    if (held) print h "\t" $0 > ENVIRON["P"]; else print > ENVIRON["M"]
+                }'; then
             lo_reason="the content check failed: could not compare the hashes; review by hand"
             return 1
         fi
@@ -1781,7 +1824,8 @@ EOF
     # the object store that nothing refers to, as `git add` leaves once the
     # worktree's index is gone. With STUB_GIT_HASH=short, `git hash-object
     # --stdin-paths` drops its last line, as a file vanishing during the
-    # check would, and with STUB_GIT_REVLIST=fail, `git rev-list` fails.
+    # check would; with STUB_GIT_REVLIST=fail, `git rev-list --objects`
+    # fails, and with STUB_GIT_REVLIST=refs, `git rev-list --no-walk`.
     (
         set -e
         mkdir -p "$tmp/bin-git"
@@ -1801,7 +1845,11 @@ case "$1 $2 ${3##*/}" in
         echo "error: failed to delete '$p': Directory not empty" >&2
         exit 128 ;;
 esac
-if [ "$1" = rev-list ] && [ "${STUB_GIT_REVLIST:-}" = fail ]; then
+if [ "$1 $2" = "rev-list --no-walk" ] && [ "${STUB_GIT_REVLIST:-}" = refs ]; then
+    echo "fatal: stub: cannot read the refs" >&2
+    exit 128
+fi
+if [ "$1 $2" = "rev-list --objects" ] && [ "${STUB_GIT_REVLIST:-}" = fail ]; then
     echo "fatal: stub: rev-list failed" >&2
     exit 128
 fi
@@ -1826,6 +1874,8 @@ EOF
     expect "a short hash list keeps the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: git hash-object printed 1 hash\(es\) for 2 file\(s\)'
     out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_REVLIST=fail bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "a failing rev-list keeps the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: git rev-list: fatal: stub: rev-list failed'
+    out="$(PATH="$tmp/bin-git:$PATH" STUB_GIT_REVLIST=refs bash "$script" --no-gh "$tmp/work" 2>&1)"
+    expect "refs that cannot be read keep the leftover" 'KEEP    .*/lo-short  not a registered worktree; the content check failed: could not read the refs: fatal: stub: cannot read the refs'
     out="$(PATH="$tmp/bin-git:$PATH" bash "$script" --no-gh "$tmp/work" 2>&1)"
     expect "the same leftover is deleted when the check works" 'DELETE  .*/lo-short  not a registered worktree; nothing would be lost'
 
@@ -1886,8 +1936,18 @@ EOF
         backdate $lo/lo-staged $lo/lo-hist $lo/lo-idx $lo/lo-stash-old $lo/lo-stash-new
     ) || { echo "FAIL: could not build the staged-content fixture"; return 1; }
 
+    # count_lines <description> <expected> <pattern>: $out has that many
+    # lines matching the pattern (grep -E).
+    count_lines() {
+        local got
+        got="$(grep -cE -- "$3" <<<"$out" || true)"
+        if [ "$got" = "$2" ]; then echo "  ok    $1"
+        else echo "  FAIL  $1 (expected $2 line(s) matching $3, got $got)"; fails=$((fails + 1)); fi
+    }
+
     echo "leftover whose content is only staged:"
-    out="$(bash "$script" --no-gh "$tmp/work" 2>&1)"
+    out="$(GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" 2>&1)"
+    count_lines "the history is walked once for every leftover" 1 '^debug: listing the objects in the whole history$'
     expect "a leftover with a change only staged is kept" 'KEEP    .*/lo-staged  not a registered worktree; 2 file\(s\) git does not hold'
     expect "the staged file is named" "^            a\\.txt \\(in no ref's history\\)$"
     expect "the staged symlink is named" "^            link \\(symlink, in no ref's history\\)$"
@@ -1896,12 +1956,52 @@ EOF
     expect "its file is named" "^            i\\.txt \\(in no ref's history\\)$"
     expect "a leftover with content in the latest stash is deleted" 'DELETE  .*/lo-stash-new  not a registered worktree; nothing would be lost \(1 file'
     expect "a leftover with content only in an older stash is kept" 'KEEP    .*/lo-stash-old  not a registered worktree; 1 file\(s\) git does not hold'
-    out="$(bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    out="$(GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    count_lines "with refs unchanged, the checks again before deleting walk no history" 1 '^debug: listing the objects in the whole history$'
     if [ -f "$tmp/work/.claude/worktrees/lo-staged/a.txt" ]; then echo "  ok    lo-staged kept by --execute"; else echo "  FAIL  lo-staged should be kept"; fails=$((fails + 1)); fi
     if [ -e "$tmp/work/.claude/worktrees/lo-hist" ]; then echo "  FAIL  lo-hist should be removed"; fails=$((fails + 1)); else echo "  ok    lo-hist removed"; fi
     if [ -f "$tmp/work/.claude/worktrees/lo-idx/i.txt" ]; then echo "  ok    lo-idx kept by --execute"; else echo "  FAIL  lo-idx should be kept"; fails=$((fails + 1)); fi
     if [ -f "$tmp/work/.claude/worktrees/lo-stash-old/a.txt" ]; then echo "  ok    lo-stash-old kept by --execute"; else echo "  FAIL  lo-stash-old should be kept"; fails=$((fails + 1)); fi
     if [ -e "$tmp/work/.claude/worktrees/lo-stash-new" ]; then echo "  FAIL  lo-stash-new should be removed"; fails=$((fails + 1)); else echo "  ok    lo-stash-new removed"; fi
+
+    # The lists of objects git holds last the run only while the refs stay
+    # the same. lo-tagged holds t.txt as it was in the parent of the commit
+    # tag keep-tag points to. A stub git deletes keep-tag when --execute
+    # removes wt-drop-tag, which comes before the leftovers, so the check
+    # again before deleting lo-tagged must list the objects again and keep
+    # it.
+    (
+        set -e
+        cd "$tmp/work"
+        lo=.claude/worktrees
+        t1="$(echo 't v1' | git hash-object -w --stdin)"
+        t2="$(echo 't v2' | git hash-object -w --stdin)"
+        c1="$(git commit-tree -p main -m t1 "$(printf '100644 blob %s\tt.txt\n' "$t1" | git mktree)")"
+        git tag keep-tag "$(git commit-tree -p "$c1" -m t2 "$(printf '100644 blob %s\tt.txt\n' "$t2" | git mktree)")"
+        mkdir $lo/lo-tagged && echo 't v1' > $lo/lo-tagged/t.txt
+        git worktree add -q --detach "$tmp/wt-drop-tag" main
+        mkdir -p "$tmp/bin-git3"
+        {
+            printf '#!/bin/sh\nreal='\''%s'\''\n' "$(command -v git)"
+            cat <<'EOF'
+if [ "$1 $2 ${3##*/}" = "worktree remove wt-drop-tag" ]; then
+    "$real" worktree remove "$3" || exit 1
+    exec "$real" tag -d keep-tag >/dev/null
+fi
+exec "$real" "$@"
+EOF
+        } > "$tmp/bin-git3/git"
+        chmod +x "$tmp/bin-git3/git"
+        backdate $lo/lo-tagged "$tmp/wt-drop-tag" .git/worktrees/wt-drop-tag
+    ) || { echo "FAIL: could not build the changed-refs fixture"; return 1; }
+
+    echo "refs change between the listing and the check again before deleting (stub git, --execute):"
+    out="$(PATH="$tmp/bin-git3:$PATH" GIT_CLEANUP_DEBUG=1 bash "$script" --no-gh "$tmp/work" --execute 2>&1)" || true
+    expect "the leftover is listed for deletion while the tag holds its content" 'DELETE  .*/lo-tagged  not a registered worktree; nothing would be lost'
+    expect "the worktree whose removal deletes the tag is removed" 'removed worktree .*/wt-drop-tag$'
+    expect "the changed refs are noticed" '^debug: refs changed; the lists of objects git holds are made again$'
+    expect "the leftover is kept once the tag is gone" "kept leftover .*/lo-tagged: 1 file\\(s\\) git does not hold, for example: \\(checked again before deleting\\)"
+    if [ -f "$tmp/work/.claude/worktrees/lo-tagged/t.txt" ]; then echo "  ok    lo-tagged kept"; else echo "  FAIL  lo-tagged should be kept"; fails=$((fails + 1)); fi
 
     # A branch with far more unmerged commits than two pipe buffers (64 KiB
     # each) hold in `git cherry` output, built with git fast-import. A
