@@ -79,12 +79,15 @@ LINT_RUFF ?= ruff
 SSOT_CHECK ?= scripts/ssot_check.py
 SSOT_CHECK_ARGS ?=
 RUN_PYTEST ?= scripts/run_pytest.sh
+MERGE_CHECK ?= scripts/check_merge_ready.py
+PR ?=
+ALLOW_BEHIND ?=
 PYTEST_WORKERS ?= 4
 PYTEST_ARGS ?=
 
 .PHONY: help setup setup-data setup-related-repos install dev build test lint format clean git-cleanup check-git-cleanup
 .PHONY: post-image-assets check-post-image-assets check-lint worktree-setup check-worktree-setup check-env-local check-ssot
-.PHONY: pytest pytest-all check-pytest post-lint check-post-lint
+.PHONY: pytest pytest-all check-pytest post-lint check-post-lint merge-check check-merge-check
 
 help:
 	@echo "Available commands:"
@@ -117,6 +120,9 @@ help:
 	@echo "  make check-env-local - Self-test scripts/check_env_local.sh, the .env.local guard"
 	@echo "  make check-ssot - Self-test scripts/ssot_check.py, then check that instructions have one"
 	@echo "                    canonical home (config: ssot.toml; SSOT_CHECK_ARGS=--all lists review-only findings)"
+	@echo "  make merge-check PR=<n> - Before merging: the latest review record is at the head with verdict"
+	@echo "                    merge, and the branch contains its base (ALLOW_BEHIND=1 accepts one behind it)"
+	@echo "  make check-merge-check - Self-test scripts/check_merge_ready.py with a stub gh"
 
 setup: setup-data setup-related-repos
 	@echo "Add project-specific setup checks"
@@ -220,7 +226,7 @@ dev:
 build:
 	@echo "Replace with project-specific build or render command"
 
-test: lint check-git-cleanup check-post-image-assets check-post-lint check-lint check-worktree-setup check-env-local check-ssot check-pytest pytest
+test: lint check-git-cleanup check-post-image-assets check-post-lint check-lint check-worktree-setup check-env-local check-ssot check-merge-check check-pytest pytest
 	@echo "Replace with project-specific test command"
 
 # Routine and full pytest runs. scripts/run_pytest.sh adds -m "not slow" to the
@@ -313,3 +319,17 @@ check-post-lint:
 check-ssot:
 	@python3 "$(SSOT_CHECK)" --test
 	@python3 "$(SSOT_CHECK)" $(SSOT_CHECK_ARGS)
+
+# Merge readiness: reads the pull request and its compare result with gh and
+# changes nothing. ALLOW_BEHIND=1 accepts a branch behind its base. See
+# "Merging Pull Requests" in docs/manager-agent.md.
+merge-check:
+ifeq (,$(strip $(PR)))
+	@echo "Usage: make merge-check PR=<n> [ALLOW_BEHIND=1]"
+	@exit 2
+else
+	@python3 "$(MERGE_CHECK)" --pr $(call shq,$(strip $(PR))) $(if $(filter 1,$(ALLOW_BEHIND)),--allow-behind)
+endif
+
+check-merge-check:
+	@python3 "$(MERGE_CHECK)" --self-test
