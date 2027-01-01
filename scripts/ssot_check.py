@@ -32,7 +32,8 @@ Checks (the name in brackets is the one used in the report and in fail_on):
               canonical doc, or with more unpointed rules than its limit
   [link]      a pointer to a section that does not exist: a Markdown link
               with a #anchor, or the quoted-heading forms
-              docs/x.md "Heading" and "Heading" in docs/x.md
+              docs/x.md "Heading" and "Heading" in docs/x.md; in
+              docs/a.md "A" and "B" in docs/b.md, "B" may be in either file
   [external_link] a [link] finding whose target lies under one of the
               paths in links.external_paths, such as clones of related
               repositories under _repos/: the target is whatever is checked
@@ -557,26 +558,28 @@ QUOTE_RE = re.compile(QUOTE)
 
 
 def section_pointers(text):
-    """Quoted-heading pointers in text: list of (path, heading)."""
+    """Quoted-heading pointers in text: list of (paths, heading).
+
+    paths holds one path, or two when the heading may be in either: the last
+    heading of a forward list that is directly followed by "in", "of" or
+    "from" and a path, as in docs/a.md "Alpha", and "Beta" in docs/b.md,
+    where "Beta" may belong to either file. The forward path comes first."""
     found, forward = [], set()
     for m in FWD_RE.finditer(text):
         quotes = list(QUOTE_RE.finditer(text, m.start(2), m.end(2)))
-        # A last heading followed by "in", "of" or "from" and a path starts a
-        # reverse pointer, as in docs/a.md "Alpha", and "Beta" in docs/b.md;
-        # a single heading stays with both paths, since either may be meant.
         tail = REV_TAIL_RE.match(text, m.end(2))
-        if tail and len(quotes) > 1:
-            quotes, tail = quotes[:-1], None
         for q in quotes:
-            if not tail:
-                forward.add(q.start())
-            found.append((m.group(1), q.group(1)))
+            paths = (m.group(1),)
+            if tail and q is quotes[-1]:
+                paths = tuple(dict.fromkeys(paths + (tail.group(1),)))
+            forward.add(q.start())
+            found.append((paths, q.group(1)))
     for m in REV_RE.finditer(text):
         path = m.groups()[-1]
-        # A heading that a forward list keeps belongs to that list's path.
+        # A heading of a forward list is handled above.
         for q in QUOTE_RE.finditer(text, m.start(1), m.end(1)):
             if q.start() not in forward:
-                found.append((path, q.group(1)))
+                found.append(((path,), q.group(1)))
     # A section name starts with a capital letter (or code) and is not a sentence.
     return [(p, q) for p, q in found
             if not q.rstrip().endswith((".", "!", "?")) and re.match(r"[`*]*[A-Z0-9`]", q)]
@@ -944,16 +947,19 @@ class Checker:
                         ok += 1
             # An inline code span holding a quoted heading is an example of
             # the pointer syntax, such as `docs/x.md "Section"`.
-            for path, heading in section_pointers(re.sub(r"`[^`]*`", strip_quoted_code, line)):
-                target_rel = self.resolve(path, base_dir)
-                if target_rel is None:
-                    if self.in_canonical_dir(path):
+            for paths, heading in section_pointers(re.sub(r"`[^`]*`", strip_quoted_code, line)):
+                targets = []
+                for path in paths:
+                    target_rel = self.resolve(path, base_dir)
+                    if target_rel is not None:
+                        targets.append(target_rel)
+                    elif self.in_canonical_dir(path):
                         self.add_link(rel, where, path, "file not found: %s" % path)
-                    continue
-                d = self.doc(target_rel)
-                if not d.has_section(heading):
-                    self.add_link(rel, where, target_rel, 'no heading or bold lead-in "%s" in %s' % (heading, target_rel))
-                elif self.in_canonical_dir(target_rel):
+                # A heading that may be in either file needs to be in one.
+                found_in = [t for t in targets if self.doc(t).has_section(heading)]
+                if targets and not found_in:
+                    self.add_link(rel, where, targets[0], 'no heading or bold lead-in "%s" in %s' % (heading, " or ".join(targets)))
+                elif any(self.in_canonical_dir(t) for t in found_in):
                     ok += 1
         return ok
 
@@ -1357,6 +1363,26 @@ def run_edge_tests(tmp, expect):
     expect(any(c == "link" and "ext/SKILL.md:3" in w for c, w, _m in strict),
            "without links.external_paths, a broken pointer into a clone is link")
 
+    # A last forward heading before "in" and a path is found in either file;
+    # a path that does not resolve, such as "SKILL.md files", leaves the forward file.
+    attrib = os.path.join(tmp, "attrib")
+    write_tree(attrib, {
+        "docs/x.md": "# X\n\n## Alpha\n\nText.\n",
+        "docs/a.md": "# A\n\n## Alpha\n\nText.\n",
+        "docs/b.md": "# B\n\n## Beta\n\nText.\n",
+        ".claude/skills/attrib/SKILL.md": "# Attrib\n\n"
+        "1. See docs/x.md \"Alpha\" and \"Beta\" in SKILL.md files.\n"
+        "2. See docs/a.md \"Alpha\", and \"Beta\" in docs/b.md.\n"
+        "3. See docs/x.md \"Alpha\" and \"Gamma\" in docs/b.md.\n",
+    })
+    attrib_links = [(w, m) for c, w, m in Checker(attrib, load_config(None), None).run() if c == "link"]
+    expect(any("SKILL.md:3" in w and '"Beta" in docs/x.md' in m for w, m in attrib_links),
+           "a last forward heading before a file name that does not resolve is checked in the forward file")
+    expect(not any("SKILL.md:4" in w for w, _m in attrib_links),
+           "negative control: a last forward heading found only in the reverse file passes")
+    expect(any("SKILL.md:5" in w and '"Gamma" in docs/x.md or docs/b.md' in m for w, m in attrib_links),
+           "a last forward heading in neither file is reported, naming the forward file first")
+
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
     write_tree(small, {
@@ -1404,8 +1430,10 @@ def run_self_test():
             expect(True, "unknown config key is an error")
 
         # Quoted-heading pointers that list several headings, in both forms.
+        # A pair is (path, heading), or (paths, heading) when the heading may
+        # be in either of the paths.
         def pointers_are(text, *pairs):
-            return set(section_pointers(text)) == set(pairs)
+            return set(section_pointers(text)) == {((p,) if isinstance(p, str) else p, h) for p, h in pairs}
 
         x3 = [("docs/x.md", h) for h in ("Alpha", "Beta", "Gamma")]
         expect(pointers_are('See docs/x.md "Alpha", "Beta", and "Gamma".', *x3),
@@ -1422,15 +1450,17 @@ def run_self_test():
                'negative control: "or" does not join a reverse list, so only the quote before the path is a heading')
         expect(pointers_are('See docs/x.md "Alpha", "Beta", and the "Gamma" section.', *x3),
                'forward pointer whose last heading follows "and the" finds all three headings')
-        expect(pointers_are('See docs/a.md "Alpha", and "Beta" in docs/b.md.', ("docs/a.md", "Alpha"), ("docs/b.md", "Beta")),
-               "negative control: in a sentence with both forms, each heading belongs only to its own file")
+        ab = ("docs/a.md", "docs/b.md")
+        expect(pointers_are('See docs/a.md "Alpha", and "Beta" in docs/b.md.', ("docs/a.md", "Alpha"), (ab, "Beta")),
+               "in a sentence with both forms, the last heading of the forward list may be in either file")
         expect(pointers_are('See docs/a.md "Alpha", "Beta", and "Gamma" in docs/b.md.',
-                            ("docs/a.md", "Alpha"), ("docs/a.md", "Beta"), ("docs/b.md", "Gamma")),
-               "in a sentence with both forms, only the last heading of the forward list goes to the reverse path")
-        expect(pointers_are('Follow docs/x.md "Nope" in README.md.', ("docs/x.md", "Nope"), ("README.md", "Nope")),
-               "a forward pointer with one heading before \"in\" and a path keeps both readings")
-        expect(pointers_are('See docs/x.md "Alpha" in SKILL.md files.', ("docs/x.md", "Alpha"), ("SKILL.md", "Alpha")),
-               "a forward pointer with one heading keeps its file when a non-canonical file name follows")
+                            ("docs/a.md", "Alpha"), ("docs/a.md", "Beta"), (ab, "Gamma")),
+               "in a sentence with both forms, the other headings of the forward list stay with its file")
+        expect(pointers_are('Follow docs/x.md "Nope" in README.md.', (("docs/x.md", "README.md"), "Nope")),
+               "a forward pointer with one heading before \"in\" and a path may be in either file")
+        expect(pointers_are('See docs/x.md "Alpha" and "Beta" in SKILL.md files.',
+                            ("docs/x.md", "Alpha"), (("docs/x.md", "SKILL.md"), "Beta")),
+               "the last heading before \"in\" and a file name keeps the forward file as a candidate")
         expect(pointers_are('See docs/x.md "Alpha", order "Beta".', ("docs/x.md", "Alpha")),
                'negative control: a word that starts with "or" does not join a list')
         expect(pointers_are('See docs/x.md "Alpha" but not "Beta".', ("docs/x.md", "Alpha")),
