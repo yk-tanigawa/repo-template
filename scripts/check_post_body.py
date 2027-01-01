@@ -552,6 +552,16 @@ def hook_self_test() -> tuple[list[str], int]:
             ("heredoc to a bash script", "bash script.sh <<'EOF'\ngh pr comment 1 --body hi\nEOF", []),
             ("heredoc with a gh post to cat", f"cat > {t / 'y.md'} <<'EOF'\ngh pr comment 1 --body hi\nEOF", []),
             ("heredoc with a gh post piped to grep", "cat <<'EOF' | grep gh\ngh pr comment 1 --body hi\nEOF", []),
+            ("a } the tracker did not open does not close a subshell",
+             "( function f { :; }; cd sub ); gh issue comment 3 -F good.md", [J("good.md", "comment")]),
+            ("heredoc with a gh post inside backticks, written to a file",
+             "note=`cat <<'EOF'\ngh pr comment 1 --body hi\nEOF\n`; echo \"$note\" > notes.md", []),
+            ("heredoc with a gh post inside ${...}, written to a file",
+             "echo ${NOTE:-$(cat <<'EOF'\ngh pr comment 1 --body hi\nEOF\n)} > notes.md", []),
+            ("review case: heredoc in backticks inside double quotes, written to a file",
+             "echo \"`cat <<'EOF'\ngh pr comment 1 --body hi\nEOF\n`\" > x.md", []),
+            ("review case: heredoc in ${...}, written to a file",
+             "echo ${x:-$(cat <<'EOF'\nNotes.\ngh pr comment 1 --body hi\nEOF\n)} > a.md", []),
             ("heredoc to cat, then a pipe to bash after a newline",
              "cat > n.md <<'EOF'\ngh pr comment 1 --body hi\nEOF\necho hi | bash", []),
             ("heredoc through a pipeline that ends in grep", "cat <<'EOF' | tee log | grep gh\ngh pr comment 1 --body hi\nEOF", []),
@@ -622,6 +632,21 @@ def hook_self_test() -> tuple[list[str], int]:
              "if true; then cat <<'EOF'; fi | bash\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
             ("heredoc with a gh post in a case piped to bash",
              "case x in x) cat <<'EOF';; esac | bash\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("heredoc with a gh post piped to { bash; }",
+             "cat <<'EOF' | { bash; }\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("heredoc with a gh post piped to { bash -s; }",
+             "cat <<'EOF' | { bash -s; }\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("heredoc with a gh post piped to (bash)",
+             "cat <<'EOF' | (bash)\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("heredoc with a gh post piped to an if that runs bash",
+             "cat <<'EOF' | if true; then bash; fi\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("heredoc with a gh post to bash -s -- -c x",
+             "bash -s -- -c x <<'EOF'\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
+            ("gh post after (( 1 << 2 ))", "(( x = 1 << 2 ))\ngh pr comment 1 --body hi", "inline"),
+            ("$GH post after (( 1 << 2 ))", "(( x = 1 << 2 ))\n$GH pr comment 1 --body hi", "could not match"),
+            ("gh post after let x=1<<2", "let x=1<<2\ngh pr comment 1 --body hi", "inline"),
+            ("$GH post after let x=1<<2", "let x=1<<2\n$GH pr comment 1 --body hi", "could not match"),
+            ("$GH post after << with a digit delimiter", "cat <<2\n$GH pr comment 1 --body hi\n2", "could not match"),
             ("heredoc with a gh post to bash -o pipefail",
              "bash -o pipefail <<'EOF'\ngh pr comment 1 --body hi\nEOF", "runs a heredoc or here-string"),
             ("heredoc with a gh post to bash -e -u", "bash -e -u <<EOF\ngh pr comment 1 --body hi\nEOF",
@@ -665,6 +690,27 @@ def hook_self_test() -> tuple[list[str], int]:
             expect(f"blocks {label}", code == hook.BLOCK and needle in err, f"exit {code}: {err}")
         code, err = decide("echo 'gh pr view 3 unclosed")
         expect("allows an unparsable command that does not post", code == hook.ALLOW, err)
+
+        # A substitution text is analyzed once per run: not again for the script of bash -c or the
+        # words of eval, nor again to ask whether the text a shell runs holds a post.
+        orig = hook.analyze
+        seen: dict[str, int] = {}
+
+        def counting(command: str, *a: object, **k: object) -> None:
+            seen[command] = seen.get(command, 0) + 1
+            return orig(command, *a, **k)  # type: ignore[arg-type]
+
+        hook.analyze = counting
+        try:
+            body = "cat <<'EOF'\necho hi\ngh pr comment 1 --body hi\nEOF\n"
+            for label, command in (("eval", f'eval "$({body})"'), ("bash -c", f'bash -c "$({body})"'),
+                                   ("nested", f'eval "$(echo "$({body})")"')):
+                seen.clear()
+                code, err = decide(command)
+                expect(f"analyzes each substitution once: {label}", code == hook.BLOCK and max(seen.values()) == 1,
+                       f"exit {code}, {seen}")
+        finally:
+            hook.analyze = orig
 
         # The crash fallback blocks a possible post and lets anything else through.
         orig = hook.analyze
