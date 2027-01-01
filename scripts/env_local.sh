@@ -514,6 +514,11 @@ EOF
     if example_lists "$tmp/lists" LINT_SKIP && ! example_lists "$tmp/lists-not" LINT_SKIP; then ok "example_lists finds # NAME= and not a longer name or NAME= in text"
     else fail "example_lists finds # NAME= and not a longer name or NAME= in text"; fi
 
+    printf '%s\n' 'A := $(OLD) OLD_X XOLD' 'OLD=1 # OLD' 'x' > "$tmp/rename"
+    rename_word "$tmp/rename" OLD NEW
+    if [ "$(cat "$tmp/rename")" = "$(printf '%s\n' 'A := $(NEW) OLD_X XOLD' 'NEW=1 # NEW' 'x')" ]; then ok "rename_word replaces whole words only, at the start, the end and inside a line"
+    else fail "rename_word replaces whole words only, at the start, the end and inside a line"; cat "$tmp/rename"; fi
+
     loader_tests "$tmp"
     make_tests "$root" "$tmp"
     renamed_tests "$root" "$tmp"
@@ -718,7 +723,9 @@ loader_tests() {
 # rename_word <file> <old> <new>: replace <old> where it is a whole word.
 rename_word() {
     local file="$1" old="$2" new="$3" line out
-    local re="^(.*[^A-Za-z0-9_]|)$old([^A-Za-z0-9_].*|)\$"
+    # Optional groups, not an empty alternative, which bash 3.2 on macOS
+    # cannot compile.
+    local re="^(.*[^A-Za-z0-9_])?$old([^A-Za-z0-9_].*)?\$"
     if [ -z "$old" ] || [ "$old" = "$new" ]; then return 0; fi
     while IFS= read -r line || [ -n "$line" ]; do
         out=""
