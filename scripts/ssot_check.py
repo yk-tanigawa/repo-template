@@ -52,9 +52,12 @@ Checks (the name in brackets is the one used in the report and in fail_on):
               value is reported
   [hierarchy] a link that bypasses a subdirectory's README.md index and
               points straight into that subdirectory
+  [stale_allow] an [[allow]] entry that matched no finding in the run
 
-The hint of a [decision] finding names only a canonical sentence that meets
-the minimum.
+An [[allow]] entry in the config drops one restated, rule or fuzzy finding:
+it names the check, the file, the canonical section (path#Heading) and the
+start of the sentence or paragraph, with a required reason. The hint of a
+[decision] finding names only a canonical sentence that meets the minimum.
 Files whose first line matches the generated marker are skipped.
 
   --root DIR    repository to check (default: the parent of scripts/)
@@ -70,6 +73,7 @@ Exit status: 0 when no finding is in a check listed in fail_on (or with
 """
 
 import argparse
+import io
 import math
 import os
 import re
@@ -80,8 +84,11 @@ from collections import defaultdict
 from fnmatch import fnmatch
 
 MEMORY_ENV = "SSOT_MEMORY_DIR"
-ALL_CHECKS = ["verbatim", "fuzzy", "restated", "rule", "decision", "size", "link", "external_link", "memory", "hierarchy"]
+ALL_CHECKS = ["verbatim", "fuzzy", "restated", "rule", "decision", "size", "link", "external_link", "memory", "hierarchy",
+              "stale_allow"]
 ADVISORY_CHECKS = ["fuzzy", "external_link"]
+# Checks whose findings name a pair that an [[allow]] entry can allow.
+ALLOW_CHECKS = ["restated", "rule", "fuzzy"]
 
 DEFAULT_CONFIG = {
     "canonical": {"paths": ["docs"]},
@@ -117,6 +124,7 @@ DEFAULT_CONFIG = {
         "max_words": 80,
     },
     "report": {"fail_on": [c for c in ALL_CHECKS if c not in ADVISORY_CHECKS]},
+    "allow": [],
 }
 
 
@@ -308,6 +316,11 @@ def load_config(path):
         for section, values in loaded.items():
             if section not in DEFAULT_CONFIG:
                 raise ConfigError("unknown section [%s] in %s" % (section, path))
+            if section == "allow":
+                if not isinstance(values, list):
+                    raise ConfigError("allow must be an array of tables, written [[allow]], in %s" % path)
+                config["allow"] = values
+                continue
             for key, value in values.items():
                 if key not in DEFAULT_CONFIG[section]:
                     raise ConfigError("unknown key %s.%s in %s" % (section, key, path))
@@ -326,6 +339,18 @@ def load_config(path):
         for check in lim.get("skip_checks", []):
             if check not in ALL_CHECKS:
                 raise ConfigError("unknown check in skip_checks: %s" % check)
+    for n, entry in enumerate(config["allow"], 1):
+        if not isinstance(entry, dict):
+            raise ConfigError("allow entries must be tables")
+        for key, value in entry.items():
+            if key not in ALLOW_KEYS:
+                raise ConfigError("unknown key %s in [[allow]] %d" % (key, n))
+            check_type("allow.%s" % key, value, "")
+        for key in ALLOW_KEYS:
+            if not entry.get(key, "").strip():
+                raise ConfigError("[[allow]] %d needs a non-empty %s" % (n, key))
+        if entry["check"] not in ALLOW_CHECKS:
+            raise ConfigError("[[allow]] %d: check must be one of %s, not %s" % (n, ", ".join(ALLOW_CHECKS), entry["check"]))
     for key in ("scan.generated_marker", "pointers.decision_pattern"):
         section, name = key.split(".")
         try:
@@ -336,6 +361,7 @@ def load_config(path):
 
 
 LIMIT_KEYS = {"path": "", "max_words": 0, "max_rules": 0, "skip_checks": []}
+ALLOW_KEYS = ("check", "file", "section", "text", "reason")
 
 
 def check_type(name, value, default):
@@ -625,6 +651,8 @@ class Checker:
         self.marker = re.compile(config["scan"]["generated_marker"])
         self.decision_re = re.compile(config["pointers"]["decision_pattern"], re.I)
         self.doc_cache = {}
+        self.allow_used = set()  # indexes of [[allow]] entries that matched a finding
+        self.allowed = 0  # findings dropped by [[allow]] entries
 
     # -- files -------------------------------------------------------------
     def excluded(self, rel):
@@ -660,8 +688,39 @@ class Checker:
             self.doc_cache[rel] = Doc(full, rel, read_text(full)) if os.path.isfile(full) else None
         return self.doc_cache[rel]
 
-    def add(self, check, where, message):
+    def add(self, check, where, message, pairs=()):
+        """Record a finding unless an [[allow]] entry matches it. pairs lists
+        the (file, canonical file, canonical line, text) readings of the
+        finding that an entry may name."""
+        matched = [n for n, entry in enumerate(self.config["allow"])
+                   if entry["check"] == check and any(self.allow_matches(entry, *p) for p in pairs)]
+        if matched:
+            self.allow_used.update(matched)
+            self.allowed += 1
+            return
         self.findings.append((check, where, message))
+
+    def allow_matches(self, entry, file, canon_rel, canon_line, text):
+        """Whether an [[allow]] entry names this pair: the file, the canonical
+        section as path#Heading (the heading text or its anchor; the path
+        alone for text above the first heading), and the start of the text,
+        with whitespace normalized."""
+        path, _, heading = entry["section"].partition("#")
+        title = self.heading_of(canon_rel, canon_line)
+        if heading:
+            same_section = norm_heading(heading) == norm_heading(title) or heading.lower() == slugify(title)
+        else:
+            same_section = title == ""
+        return (os.path.normpath(entry["file"]) == os.path.normpath(file)
+                and os.path.normpath(path) == os.path.normpath(canon_rel) and same_section
+                and " ".join(text.split()).startswith(" ".join(entry["text"].split())))
+
+    def report_stale_allow(self):
+        for n, entry in enumerate(self.config["allow"]):
+            if n not in self.allow_used:
+                self.findings.append(("stale_allow", "[[allow]] %d" % (n + 1),
+                                      '%s in %s, section %s, text "%s" matched no finding; remove the entry or update it'
+                                      % (entry["check"], entry["file"], entry["section"], entry["text"])))
 
     # -- run ---------------------------------------------------------------
     def run(self):
@@ -681,6 +740,7 @@ class Checker:
         self.check_hierarchy()
         if self.memory_dir:
             self.check_memory()
+        self.report_stale_allow()
         return self.findings
 
     # -- canonical sentence index -----------------------------------------
@@ -741,8 +801,9 @@ class Checker:
         return "%s:%d (%s): %s" % (rel, line, self.section_of(rel, line), preview(sent, 110))
 
     def restatement(self, text, skip=()):
-        """Match text against the canonical sentences; return (check, detail) or
-        None. A check in skip is not reported, so the other one can be.
+        """Match text against the canonical sentences; return (check, detail,
+        sentence of text, index of the canonical sentence) or None. A check in
+        skip is not reported, so the other one can be.
 
         The canonical sentence must be long_enough() for both checks, and so
         must text for restated: a bullet that is only a file name or a command
@@ -767,10 +828,11 @@ class Checker:
                     best_rule = (cov, cos, i, s)
         if "restated" not in skip and best_cos and best_cos[0] >= self.th["sentence_similarity"]:
             return "restated", "%s\n      is %d%% similar to %s" % (
-                preview(best_cos[2]), best_cos[0] * 100, self.where_sentence(best_cos[1]))
+                preview(best_cos[2]), best_cos[0] * 100, self.where_sentence(best_cos[1])), best_cos[2], best_cos[1]
         if "rule" not in skip and best_rule:
             return "rule", "%s\n      restates (coverage %d%%, cosine %d%%) %s" % (
-                preview(best_rule[3]), best_rule[0] * 100, best_rule[1] * 100, self.where_sentence(best_rule[2]))
+                preview(best_rule[3]), best_rule[0] * 100, best_rule[1] * 100,
+                self.where_sentence(best_rule[2])), best_rule[3], best_rule[2]
         return None
 
     def nearest(self, text):
@@ -784,13 +846,17 @@ class Checker:
                     best = (cos, i)
         return best
 
-    def section_of(self, rel, line):
-        d = self.doc(rel)
+    def heading_of(self, rel, line):
+        """The text of the last heading at or above line in rel, or ""."""
         title = ""
-        for idx, text in enumerate(d.lines[:line]):
+        for text in self.doc(rel).lines[:line]:
             m = re.match(r"\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", text)
             if m:
                 title = m.group(1)
+        return title
+
+    def section_of(self, rel, line):
+        title = self.heading_of(rel, line)
         return '"%s"' % title if title else "top"
 
     # -- [verbatim] and [fuzzy] -------------------------------------------
@@ -839,7 +905,8 @@ class Checker:
                 if (sim >= self.th["paragraph_similarity"] and ri != rj and ti != tj
                         and not self.skipped("fuzzy", ri) and not self.skipped("fuzzy", rj)):
                     self.add("fuzzy", "%s:%d" % (ri, li), "%s\n      is %d%% similar to %s:%d: %s"
-                             % (preview(ti), sim * 100, rj, lj, preview(tj)))
+                             % (preview(ti), sim * 100, rj, lj, preview(tj)),
+                             pairs=[(ri, rj, lj, ti), (rj, ri, li, tj)])
 
     # -- [restated], [rule], [size] ---------------------------------------
     def skipped(self, check, rel):
@@ -900,7 +967,8 @@ class Checker:
             unpointed_rules += sum(1 for s in sentences if is_rule_like(s))
             hit = None if block_points else self.restatement(text, skip)
             if hit:
-                self.add(hit[0], "%s:%d" % (rel, line), hit[1])
+                canon_rel, canon_line = self.sentences[hit[3]][:2]
+                self.add(hit[0], "%s:%d" % (rel, line), hit[1], pairs=[(rel, canon_rel, canon_line, hit[2])])
                 continue
             decisions = [s for s in sentences if self.decision_re.search(s)]
             if decisions and "decision" not in skip:
@@ -1079,7 +1147,7 @@ def preview(text, n=140):
     return '"%s"' % (text if len(text) <= n else text[: n - 3] + "...")
 
 
-def report(findings, config, warn_only, show_all=False, out=sys.stdout):
+def report(findings, config, warn_only, show_all=False, out=sys.stdout, allowed=0):
     counts = defaultdict(int)
     fail_on = config["report"]["fail_on"]
     for check, where, message in findings:
@@ -1088,6 +1156,8 @@ def report(findings, config, warn_only, show_all=False, out=sys.stdout):
             print("[%s] %s: %s" % (check, where, message), file=out)
     summary = ", ".join("%s %d" % (c, counts[c]) for c in ALL_CHECKS)
     print("ssot_check: %s" % summary, file=out)
+    if allowed:
+        print("ssot_check: %d finding%s dropped by [[allow]] entries" % (allowed, "" if allowed == 1 else "s"), file=out)
     advisory = [c for c in ALL_CHECKS if counts[c] and c not in fail_on]
     if advisory and not show_all:
         print("ssot_check: %s reported for review only (not in fail_on); --all lists them"
@@ -1530,6 +1600,58 @@ def run_edge_tests(tmp, expect):
     expect(either_is(4, "link"), "a missing heading whose forward file is in the repository is link")
     expect(either_is(5, "external_link"), "negative control: a missing heading whose two files are both external is external_link")
 
+    # [[allow]]: one pair, with a reason; an entry that matches nothing is stale_allow.
+    def allow_toml(check="restated", file=".claude/skills/copy/SKILL.md", section="docs/jobs.md#Job Submission",
+                   text="Record  the commit and\tthe job IDs", reason="A fixture pair."):
+        fields = [("check", check), ("file", file), ("section", section), ("text", text), ("reason", reason)]
+        return "[[allow]]\n" + "".join('%s = "%s"\n' % (k, v.replace("\t", "\\t")) for k, v in fields if v is not None)
+
+    subset_allow = parse_toml_subset(allow_toml())
+    expect(subset_allow == {"allow": [{"check": "restated", "file": ".claude/skills/copy/SKILL.md",
+                                       "section": "docs/jobs.md#Job Submission",
+                                       "text": "Record  the commit and\tthe job IDs", "reason": "A fixture pair."}]},
+           "subset reader parses an [[allow]] entry")
+    expect(config_error(allow_toml(reason=None)), "an [[allow]] entry without a reason is a config error")
+    expect(config_error(allow_toml(reason=" ")), "an [[allow]] entry with an empty reason is a config error")
+    expect(config_error(allow_toml(text="")), "an [[allow]] entry with an empty text is a config error")
+    expect(config_error(allow_toml(check="link")), "an [[allow]] entry for a check without pairs is a config error")
+    expect(config_error(allow_toml() + "line = 3\n"), "an unknown key in [[allow]] is a config error")
+    expect(config_error("[allow]\ncheck = \"restated\"\n"), "[allow] as a single table is a config error")
+
+    allow_repo = os.path.join(tmp, "allow")
+    write_tree(allow_repo, {
+        "docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+        ".claude/skills/copy/SKILL.md": "# Copy\n\n1. Record the commit and the job IDs for each submission in the job table of the run.\n",
+    })
+
+    def allow_run(*entries):
+        write_tree(tmp, {"allow.toml": "".join(entries)})
+        cfg = load_config(os.path.join(tmp, "allow.toml"))
+        # The pair is also a fuzzy finding, which these cases leave aside.
+        return cfg, [(c, w, m) for c, w, m in Checker(allow_repo, cfg, None).run() if c != "fuzzy"]
+
+    _cfg, base = allow_run()
+    expect([c for c, _w, _m in base] == ["restated"], "without an [[allow]] entry the copied sentence is restated")
+    _cfg, allowed = allow_run(allow_toml())
+    expect(allowed == [], "an [[allow]] entry that matches drops the finding (text prefix, whitespace normalized)")
+    _cfg, allowed = allow_run(allow_toml(section="docs/jobs.md#job-submission"))
+    expect(allowed == [], "an [[allow]] section may name the heading by its anchor")
+    cfg, stale = allow_run(allow_toml(), allow_toml(text="Nothing in the file starts like this"))
+    devnull = open(os.devnull, "w")
+    expect([c for c, _w, _m in stale] == ["stale_allow"] and "[[allow]] 2" in stale[0][1],
+           "an [[allow]] entry that matches no finding is reported as stale_allow")
+    expect(report(stale, cfg, False, out=devnull) == 1, "stale_allow fails under the default fail_on")
+    devnull.close()
+    summary = io.StringIO()
+    report([], cfg, False, out=summary, allowed=1)
+    expect("1 finding dropped by [[allow]] entries" in summary.getvalue(), "the report counts the findings [[allow]] entries dropped")
+    _cfg, other = allow_run(allow_toml(check="rule"))
+    expect(sorted(c for c, _w, _m in other) == ["restated", "stale_allow"],
+           "an [[allow]] entry for another check does not drop the finding and is stale")
+    _cfg, other = allow_run(allow_toml(section="docs/jobs.md#Watching Jobs (Optional)"))
+    expect(sorted(c for c, _w, _m in other) == ["restated", "stale_allow"],
+           "an [[allow]] entry for another section does not drop the finding")
+
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
     write_tree(small, {
@@ -1542,6 +1664,10 @@ def run_edge_tests(tmp, expect):
     small_config["thresholds"] = dict(small_config["thresholds"], paragraph_similarity=0.6)
     small_findings = Checker(small, small_config, None).run()
     expect(any(c == "fuzzy" for c, _w, _m in small_findings), "fuzzy finds a paraphrase when only two files are scanned")
+    # A fuzzy pair can be allowed from either file; the finding names docs/a.md first.
+    small_config["allow"] = [{"check": "fuzzy", "file": "docs/b.md", "section": "docs/a.md#A",
+                              "text": "Keep every section focused", "reason": "A fixture pair."}]
+    expect(Checker(small, small_config, None).run() == [], "an [[allow]] entry drops a fuzzy pair named from its second file")
 
 
 def run_self_test():
@@ -1723,8 +1849,9 @@ def main(argv=None):
     print("ssot_check: root %s, config %s%s" % (
         args.root, config_path if os.path.exists(config_path) else "(built-in defaults)",
         ", memory %s" % memory_dir if memory_dir else ""))
-    findings = Checker(args.root, config, memory_dir).run()
-    return report(findings, config, args.warn_only, args.all)
+    checker = Checker(args.root, config, memory_dir)
+    findings = checker.run()
+    return report(findings, config, args.warn_only, args.all, allowed=checker.allowed)
 
 
 if __name__ == "__main__":
