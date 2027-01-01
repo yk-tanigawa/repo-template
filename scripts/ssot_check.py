@@ -535,8 +535,13 @@ class Doc:
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 QUOTE = r"[\"“]([^\"”\n]{2,80})[\"”]"
 PATH = r"`?((?:\.{0,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)`?"
-FWD_RE = re.compile(PATH + r",?\s*(?:\(\s*|(?:the\s+)?(?:section|heading)\s+)?((?:" + QUOTE + r"(?:,\s+and\s+|\s+and\s+|,\s*)?)+)")
-REV_RE = re.compile(r"((?:" + QUOTE + r"(?:,\s+and\s+|\s+and\s+|,\s*))*" + QUOTE + r")\s+(?:in|of|from)\s+" + PATH)
+# Between two quoted headings of one list: "and" or "or", with or without a
+# comma before it, or a comma alone, then an optional "the". A quoted heading
+# always follows, so the regex backtracks to the alternative that reaches it
+# and the order of the alternatives does not matter.
+SEP = r"(?:(?:,\s*|\s+)(?:and|or)\s+|,\s*)(?:the\s+)?"
+FWD_RE = re.compile(PATH + r",?\s*(?:\(\s*|(?:the\s+)?(?:section|heading)\s+)?(" + QUOTE + r"(?:" + SEP + QUOTE + r")*)")
+REV_RE = re.compile(r"((?:" + QUOTE + SEP + r")*" + QUOTE + r")\s+(?:in|of|from)\s+" + PATH)
 QUOTE_RE = re.compile(QUOTE)
 
 
@@ -1376,12 +1381,29 @@ def run_self_test():
         except ConfigError:
             expect(True, "unknown config key is an error")
 
-        # Quoted-heading pointers that list three headings with a serial comma, in both forms.
-        serial = [("docs/x.md", h) for h in ("Alpha", "Beta", "Gamma")]
-        expect(section_pointers('See docs/x.md "Alpha", "Beta", and "Gamma".') == serial,
+        # Quoted-heading pointers that list several headings, in both forms.
+        def pointers_are(text, *pairs):
+            return set(section_pointers(text)) == set(pairs)
+
+        x3 = [("docs/x.md", h) for h in ("Alpha", "Beta", "Gamma")]
+        expect(pointers_are('See docs/x.md "Alpha", "Beta", and "Gamma".', *x3),
                "forward pointer with a serial comma finds all three headings")
-        expect(section_pointers('See "Alpha", "Beta", and "Gamma" in docs/x.md.') == serial,
+        expect(pointers_are('See "Alpha", "Beta", and "Gamma" in docs/x.md.', *x3),
                "reverse pointer with a serial comma finds all three headings")
+        expect(pointers_are('See docs/x.md "Alpha",and "Beta".', ("docs/x.md", "Alpha"), ("docs/x.md", "Beta")),
+               'forward pointer with ",and" and no space finds both headings')
+        expect(pointers_are('See docs/x.md "A1","B2",and "C3".', *[("docs/x.md", h) for h in ("A1", "B2", "C3")]),
+               "forward pointer with no spaces after its commas finds all three headings")
+        expect(pointers_are('See docs/x.md "Alpha", "Beta", or "Gamma".', *x3),
+               'forward pointer with a list joined by "or" finds all three headings')
+        expect(pointers_are('See "Alpha", "Beta", or "Gamma" in docs/x.md.', *x3),
+               'reverse pointer with a list joined by "or" finds all three headings')
+        expect(pointers_are('See docs/x.md "Alpha", "Beta", and the "Gamma" section.', *x3),
+               'forward pointer whose last heading follows "and the" finds all three headings')
+        expect(pointers_are('See docs/x.md "Alpha", order "Beta".', ("docs/x.md", "Alpha")),
+               'negative control: a word that starts with "or" does not join a list')
+        expect(pointers_are('See docs/x.md "Alpha" but not "Beta".', ("docs/x.md", "Alpha")),
+               "negative control: a quote after other words is not a heading of the file")
 
         config = load_config(os.path.join(repo, "ssot.toml"))
         findings = Checker(repo, config, mem).run()
