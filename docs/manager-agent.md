@@ -145,7 +145,7 @@ Allowed departures: <rule's section>: <departure>; <the person's decision>
 - `<who>` names the reviewer by capability or skill, such as "a separate agent, most capable model", or the person who reviewed.
 - The verdict is one word or phrase, `merge` or `fix first`. After `fix first`, the author fixes the findings, the reviewer checks the new head, and the manager posts a new record.
 - The sha is the head commit reviewed, at least 7 characters.
-- The test line names each target that ran at the head, such as `make test, make pytest-all: passed at 1a2b3c4; ...`. It follows the record line in the same comment, and says `passed at` the same head sha. The full run, `make pytest-all`, runs before a merge ("Keeping the Test Suite Fast" in `docs/testing-guide.md`).
+- The test line names each `make` target that ran at the head, such as `make test, make pytest-all: passed at 1a2b3c4; ...`, and says `passed at` the same head sha. It goes in the same comment or review as the record, after the record line and before any later record line there. Under a record in a list item, it may be indented as a continuation of that item. The full run, `make pytest-all`, runs before a merge ("Keeping the Test Suite Fast" in `docs/testing-guide.md`).
 - The `Allowed departures:` line is the one place where a one-off allowance for this pull request's changes is recorded ("Departures From a Written Rule"). Leave it out when there is none.
 - The record reports a review, not progress on an issue, so it has no status word. Each record is a new comment, and the latest one gives the verdict and the sha. An allowance in an earlier record's `Allowed departures:` line still stands when a later record leaves the line out.
 
