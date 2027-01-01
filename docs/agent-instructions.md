@@ -69,7 +69,7 @@ Copies drift. A skill that restates "ask before each job submission" keeps sayin
 | --- | --- |
 | `verbatim` | the same paragraph in two scanned files |
 | `fuzzy` | near-duplicate paragraphs in two scanned files, by term frequency-inverse document frequency (TF-IDF) cosine similarity; reported for review only by default |
-| `restated` | a sentence or bullet of a pointer file that is nearly the same as a sentence of a canonical doc |
+| `restated` | a sentence or bullet of a pointer file that is nearly the same as a sentence of a canonical doc; both need at least `rule_min_words` distinct words other than stop words (a threshold, 4 by default), so a bullet that is only a file name is not matched |
 | `rule` | a rule-like sentence of a pointer file, with no pointer in its paragraph or bullet, whose informative words are mostly found in one canonical sentence; the report names that sentence and its section |
 | `decision` | a sentence of a pointer file, with no pointer of its own, that says who asks, approves, or decides; these rules drift most |
 | `size` | a pointer file over its word limit with no pointer to a canonical doc, or with more unpointed rules than its limit |
