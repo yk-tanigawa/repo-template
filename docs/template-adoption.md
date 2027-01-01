@@ -69,7 +69,7 @@ A diff can make a renamed file look like a deletion plus a new file. This list r
 
 | Date | Change | What a downstream project does |
 | --- | --- | --- |
-| 2027-01-01 | Renamed `scripts/check_env_local.sh` to `scripts/env_local.sh`, because under the loader planned in `docs/env-local-loader.md` the script loads `.env.local` as well as checking it. | A project that copied the guard renames its copy and updates the call in its `Makefile` in the same change; find them with `grep -rn check_env_local .`. A project without the guard has nothing to do. |
+| 2027-01-01 | Renamed `scripts/check_env_local.sh` to `scripts/env_local.sh`, because under the loader planned in `docs/env-local-loader.md` the script loads `.env.local` as well as checking it. | A project that copied the guard replaces its copy with the template's `scripts/env_local.sh` byte for byte, and updates the call in its `Makefile` in the same change. Do not rename the old copy, because its self-test hard-codes its own name. Find the old name with `git grep -n check_env_local`. A project without the guard has nothing to do. |
 | 2026-10-16 | Renamed `docs/scientific-integrity.md` to `docs/integrity.md`. The doc now also holds integrity rules for every project, and its scientific material sits under one section. | Rename the local copy, then update references with `grep -rn scientific-integrity .`. A project without scientific content trims the "Scientific and Scholarly Claims" section and keeps the rest. |
 
 ## Updating the Template From Examples
