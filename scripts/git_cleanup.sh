@@ -427,6 +427,14 @@ resolve_path() {
     printf '%s%s\n' "${d%/}" "$tail"
 }
 
+# Print the physical form of path $1 (resolve_path), for comparing worktree
+# paths. The one fallback: $1 as given, when it is not absolute or cannot be
+# resolved (a directory on the way that cannot be entered, say).
+phys_path() {
+    case "$1" in /*) resolve_path "$1" && return 0 ;; esac
+    printf '%s\n' "$1"
+}
+
 # Print the paths a job runs from, one per line, from its text $1: Slurm's
 # WorkDir= and Command=, Grid Engine's cwd: and script_file:, and the script's
 # `#SBATCH --chdir` (or -D) and `#$ -wd` lines.
@@ -465,7 +473,7 @@ cache_job_dirs() {
 job_using() {
     local id phys tok r hits nr line rc=0
     [ -n "$job_ids" ] || return 1
-    phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
+    phys="$(phys_path "$1")"
     # The first line whose path is the worktree or under it, or an "x" line.
     # The path comes in through the environment: awk -v would expand
     # backslashes in it.
@@ -567,7 +575,7 @@ refresh_procs() {
 proc_using() {
     local phys pid cwd cmd line rc=0
     [ "$proc_state" = ok ] || return 1
-    phys="$(cd "$1" 2>/dev/null && pwd -P)" || phys="$1"
+    phys="$(phys_path "$1")"
     while IFS= read -r line; do
         # Split by hand: read with IFS=tab would merge an empty cwd field,
         # and the command line would take its place.
@@ -645,13 +653,11 @@ in_use_reason() {
 
 # Print the physical path of every registered worktree, one per line.
 registered_paths() {
-    local list line p
+    local list line
     list="$(git worktree list --porcelain)" || return 1
     while IFS= read -r line; do
         case "$line" in
-            "worktree "*)
-                p="${line#worktree }"
-                (cd "$p" 2>/dev/null && pwd -P) || echo "$p" ;;
+            "worktree "*) phys_path "${line#worktree }" ;;
         esac
     done <<<"$list"
 }
@@ -984,7 +990,7 @@ cleanup() {
     if [ -d "$lo_root" ]; then
         # -type d: a symlink here is not followed or listed.
         while IFS= read -r d; do
-            phys="$(cd "$d" 2>/dev/null && pwd -P)" || phys="$d"
+            phys="$(phys_path "$d")"
             if contains_line "$regs" "$phys"; then continue; fi
             lo_any=1
             reason="$(in_use_reason "$d" leftover)"
@@ -1089,7 +1095,7 @@ cleanup() {
             elif ! regs="$(registered_paths)"; then
                 echo "  kept $p: 'git worktree list' failed, so it is not known whether git still has it" >&2
                 failed=1
-            elif contains_line "$regs" "$(cd "$p" && pwd -P)"; then
+            elif contains_line "$regs" "$(phys_path "$p")"; then
                 failed=1  # git kept the worktree; its error is above
             elif leftover_check "$p"; then
                 if remove_leftover "$p"; then
@@ -1123,7 +1129,7 @@ cleanup() {
                 failed=1
                 continue
             fi
-            if contains_line "$regs" "$(cd "$p" && pwd -P)"; then
+            if contains_line "$regs" "$(phys_path "$p")"; then
                 echo "kept leftover $p: it is now a registered worktree (checked again before deleting)"
                 continue
             fi
@@ -1452,6 +1458,26 @@ EOF
     expect "an empty working directory does not take the command line's place" '^42 \(.*/wt-pfield/run\.sh, command line\)$'
     out="$(job_cache="$tmp/procfields"; proc_state=ok; proc_using "$tmp/wt-pfield2")" || true
     expect "a working directory is still found" '^43 \(sleep, working directory\)$'
+
+    # phys_path, which every worktree-path comparison uses: the physical
+    # path, or the path as given when it cannot be resolved.
+    echo "physical paths:"
+    out="$(phys_path "$tmp/link/work")" || true
+    if [ "$out" = "$(cd "$tmp/work" && pwd -P)" ]; then echo "  ok    a path through a symlink is resolved"
+    else echo "  FAIL  a path through a symlink is resolved (got: $out)"; fails=$((fails + 1)); fi
+    out="$(phys_path "$tmp/link/no-such-dir/x")" || true
+    if [ "$out" = "$(cd "$tmp" && pwd -P)/no-such-dir/x" ]; then echo "  ok    a missing path is resolved through its existing parent"
+    else echo "  FAIL  a missing path is resolved through its existing parent (got: $out)"; fails=$((fails + 1)); fi
+    out="$(phys_path "relative/dir")" || true
+    if [ "$out" = relative/dir ]; then echo "  ok    a relative path is given back as it is"
+    else echo "  FAIL  a relative path is given back as it is (got: $out)"; fails=$((fails + 1)); fi
+    if [ "$(id -u)" != 0 ]; then
+        mkdir -p "$tmp/noperm/sub" && chmod 000 "$tmp/noperm"
+        out="$(phys_path "$tmp/link/noperm/sub")" || true
+        chmod 755 "$tmp/noperm"
+        if [ "$out" = "$tmp/link/noperm/sub" ]; then echo "  ok    a path that cannot be resolved is given back as it is"
+        else echo "  FAIL  a path that cannot be resolved is given back as it is (got: $out)"; fails=$((fails + 1)); fi
+    fi
 
     echo "in use: processes:"
     if [ -r "/proc/$$/cmdline" ]; then
