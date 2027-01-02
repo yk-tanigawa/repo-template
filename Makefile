@@ -36,12 +36,16 @@ override env_local.hash := \#
 # MAKEFILE_LIST must be make's own: a value from the command line, from
 # MAKEFLAGS or, under make -e, from the environment would choose the directory
 # the loader script is taken from. And SHQ_NEWLINE, which the newline check
-# looks for, must be an override, so a command-line value cannot empty it.
+# looks for, must be a nonempty override, so a command-line value cannot
+# empty it.
 ifneq (file,$(origin MAKEFILE_LIST))
 $(error .env.local was not read: MAKEFILE_LIST was set from outside make ($(origin MAKEFILE_LIST)), so the directory of this Makefile is unknown)
 endif
 ifneq (override,$(origin SHQ_NEWLINE))
 $(error .env.local was not read: SHQ_NEWLINE must be defined with override define, as in the template's Makefile)
+endif
+ifeq (,$(SHQ_NEWLINE))
+$(error .env.local was not read: SHQ_NEWLINE is empty, so the newline check would find nothing; define it as in the template's Makefile)
 endif
 ifneq (,$(findstring $(SHQ_NEWLINE),$(MAKEFILE_LIST)))
 $(error .env.local was not read: a makefile path holds a newline)

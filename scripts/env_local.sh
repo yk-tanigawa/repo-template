@@ -1022,6 +1022,20 @@ EOF
         if [ "$rc" != 0 ] && grep -q 'SHQ_NEWLINE must be defined with override define' <<<"$out"; then ok "a Makefile whose SHQ_NEWLINE is a plain define stops make"
         else fail "a Makefile whose SHQ_NEWLINE is a plain define stops make"; echo "        got (exit $rc): $out"; fi
     fi
+    # An empty override define SHQ_NEWLINE would turn the newline check off
+    # as well: make stops.
+    mkdir -p "$tmp/emptynl/scripts"
+    awk '/^override define SHQ_NEWLINE$/ { print; skip = 1; next } skip && /^$/ { next } { skip = 0; print }' "$mk/Makefile" > "$tmp/emptynl/Makefile"
+    cp "$mk/.env.local.example" "$tmp/emptynl/"
+    cp "$mk/scripts/$self" "$tmp/emptynl/scripts/"
+    printf 'LINT_SKIP=ruff\n' > "$tmp/emptynl/.env.local"
+    if cmp -s "$mk/Makefile" "$tmp/emptynl/Makefile"; then
+        fail "a Makefile whose SHQ_NEWLINE is empty stops make: Makefile has no override define SHQ_NEWLINE to empty"
+    else
+        out="$(cd "$tmp/emptynl" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" help 2>&1)"; rc=$?
+        if [ "$rc" != 0 ] && grep -q 'SHQ_NEWLINE is empty' <<<"$out"; then ok "a Makefile whose SHQ_NEWLINE is empty stops make"
+        else fail "a Makefile whose SHQ_NEWLINE is empty stops make"; echo "        got (exit $rc): $out"; fi
+    fi
 
     # MAKEFILE_LIST given from outside make would choose the directory the
     # loader script is taken from: on the command line, in MAKEFLAGS, or in
