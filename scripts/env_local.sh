@@ -295,6 +295,188 @@ has_target() {
     grep -Eq "$re" "$1"
 }
 
+# project_makefiles <dir>: the makefiles in <dir> other than Makefile, one
+# path per line relative to <dir>: files named Makefile, makefile,
+# GNUmakefile or Makefile.*, or ending in .mk, .mak or .make (makefile_names,
+# which error messages quote). In a git work tree, the tracked
+# ones; elsewhere, as in the self-test's own throwaway copies, the ones find
+# sees outside hidden directories, _data and _repos.
+makefile_names="named Makefile, makefile, GNUmakefile or Makefile.*, or ending in .mk, .mak or .make"
+project_makefiles() {
+    local f
+    if env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$1" ls-files -z | tr '\0' '\n'
+    else
+        (cd "$1" && find . \( -name '.?*' -o -name _data -o -name _repos \) -prune -o -type f -print | sed 's|^\./||')
+    fi | while IFS= read -r f; do
+        case "${f##*/}" in Makefile|makefile|GNUmakefile|Makefile.*|*.mk|*.mak|*.make)
+            if [ "$f" != Makefile ] && [ -f "$1/$f" ]; then printf '%s\n' "$f"; fi ;;
+        esac
+    done
+}
+
+# normalize_rel <path>: <path> with its . and .. parts resolved; false when
+# it leaves the directory it is relative to.
+normalize_rel() {
+    local IFS=/ part
+    local -a parts=() kept=()
+    set -f
+    # shellcheck disable=SC2206
+    parts=($1)
+    set +f
+    for part in ${parts[@]+"${parts[@]}"}; do
+        case "$part" in
+            ""|.) ;;
+            ..) [ ${#kept[@]} != 0 ] || return 1
+                kept=(${kept[@]+"${kept[@]:0:$((${#kept[@]} - 1))}"}) ;;
+            *) kept+=("$part") ;;
+        esac
+    done
+    echo "${kept[*]-}"
+}
+
+# included_makefiles <dir>: set incs to the makefiles that <dir>/Makefile
+# includes, directly or from another included makefile, as paths relative to
+# <dir>, so that the make checks bring them along to each copy of Makefile.
+# make never runs in <dir> itself, and never reads its .env.local: a
+# throwaway copy holds Makefile, the other makefiles (project_makefiles),
+# .env.local.example and the scripts, and make reads it in a clean
+# environment twice, without .env.local and with a test .env.local that sets
+# the three role variables and LINT_SKIP, so that an include made
+# conditional on a setting is found; incs is the union. Each time a last
+# makefile prints MAKEFILE_LIST and stops with $(error ...), before any rule
+# runs and before any makefile is remade. make reads the copy's Makefile
+# through a second path to the copy, a symbolic link, so an include built
+# from the directory of Makefile, as $(dir $(lastword $(MAKEFILE_LIST)))mk/x.mk,
+# is recorded under that path: incs_mkdir is then 1. Paths are normalized;
+# one outside <dir> is left out, an absolute one being found by the copies
+# where it is; a relative path that holds a blank, which MAKEFILE_LIST cannot
+# tell apart, is left out with a NOTE line naming it. False, with make's
+# error in incs_err, when make stops before the last makefile. Each time,
+# make then reads the copy once more with a goal that does nothing, which
+# makes it look for every included makefile it did not find, as the make
+# checks would (GNU Make 4.x reports a missing include only then): false,
+# naming the files, when one is missing from the copy, such as an included
+# file whose name project_makefiles does not take.
+included_makefiles() {
+    local src="$1" disc link f w i j run out err joined rel
+    local data repo repos first last lp lg ph noted=""
+    local -a ws=()
+    incs=() incs_mkdir="" incs_err=""
+    disc="$(mktemp -d "$tmp/discover.XXXXXX")" || { incs_err="could not create a temporary directory"; return 1; }
+    link="$disc.link"
+    ln -s "$disc" "$link"
+    cp "$src/Makefile" "$disc/"
+    project_makefiles "$src" | while IFS= read -r f; do
+        case "$f" in */*) mkdir -p "$disc/${f%/*}" ;; esac
+        cp "$src/$f" "$disc/$f"
+    done
+    project_copy "$src" "$disc"
+    data="$(selftest_name "$src/.env.local.example" external-data-root)"
+    repo="$(selftest_name "$src/.env.local.example" example-repo)"
+    repos="$(selftest_name "$src/.env.local.example" related-repos)"
+    {
+        printf '%s=/selftest/data\n%s=/selftest/repo\n%s=ex:%s\n' "$data" "$repo" "$repos" "$repo"
+        if example_lists "$src/.env.local.example" LINT_SKIP; then echo LINT_SKIP=ruff; fi
+    } > "$disc.env"
+    printf '$(info env_local.makefiles=$(MAKEFILE_LIST))\n$(error stopped after reading the makefiles)\n' > "$disc.last.mk"
+    printf 'env_local.none:\n\t@:\n' > "$disc.none.mk"
+    # Each pattern is held in a variable, because bash 3.2 ends a
+    # ${out//...} pattern at a / even inside quotes.
+    first=" $link/Makefile " last=" $disc.last.mk " lp=" $link/" lg=" $disc/" ph=" $(cd "$disc" && pwd -P)/"
+    for run in "without .env.local" "with a test .env.local"; do
+        rm -f "$disc/.env.local"
+        if [ "$run" != "without .env.local" ]; then cp "$disc.env" "$disc/.env.local"; fi
+        out="$(cd "$disc" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 "$mkcmd" -f "$link/Makefile" -f "$disc.last.mk" 2>"$disc.err" | sed -n 's/^env_local\.makefiles=//p')"
+        if [ -z "$out" ]; then
+            err="$(grep -v 'stopped after reading the makefiles' "$disc.err" | tail -5)"
+            incs_err="make stopped while reading a throwaway copy of Makefile, $run: ${err:-no error message}"
+            return 1
+        fi
+        if ! (cd "$disc" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 "$mkcmd" -f "$link/Makefile" -f "$disc.none.mk" env_local.none) >/dev/null 2>"$disc.err"; then
+            err="$(sed -n 's/^[^:]*:[0-9]*: \(.*\): No such file or directory$/\1/p' "$disc.err" | sort -u | tr '\n' ' ')"
+            if [ -n "$err" ]; then
+                incs_err="a makefile that Makefile includes is missing from the throwaway copy: ${err% } ($run; the copy holds the files $makefile_names)"
+            else
+                incs_err="make failed on a throwaway copy of Makefile, $run: $(tail -5 "$disc.err")"
+            fi
+            return 1
+        fi
+        # Drop the first word, the copy's Makefile (3.81 puts a blank before
+        # it), and the last makefile; then the copy's directory at the start
+        # of an absolute path, under the link, logically and physically, as
+        # from $(CURDIR).
+        out=" ${out# } "
+        out=" ${out#"$first"}"
+        out="${out%"$last"} "
+        case "$out" in *"$lp"*) incs_mkdir=1 ;; esac
+        out="${out//"$lp"/ }"
+        out="${out//"$lg"/ }"
+        out="${out//"$ph"/ }"
+        set -f
+        # shellcheck disable=SC2206
+        ws=($out)
+        set +f
+        i=0
+        while [ "$i" -lt "${#ws[@]}" ]; do
+            w="${ws[$i]}"
+            case "$w" in /*) i=$((i + 1)); continue ;; esac
+            if rel="$(normalize_rel "$w")" && [ -n "$rel" ] && [ "$rel" != Makefile ] && [ -f "$disc/$rel" ]; then
+                case " ${incs[*]-} " in *" $rel "*) ;; *) incs+=("$rel") ;; esac
+            else
+                # A path with a blank: the words that, joined, name a file.
+                joined="$w" j=$((i + 1))
+                while [ "$j" -lt "${#ws[@]}" ]; do
+                    joined="$joined ${ws[$j]}"
+                    if [ -f "$disc/$joined" ]; then
+                        case "$noted" in *"[$joined]"*) ;; *)
+                            noted="${noted}[$joined]"
+                            echo "  NOTE  an included makefile's path holds a blank, so the copies leave it out: $joined" ;;
+                        esac
+                        i=$j
+                        break
+                    fi
+                    j=$((j + 1))
+                done
+            fi
+            i=$((i + 1))
+        done
+    done
+}
+
+# project_copy <from> <to>: copy .env.local.example, the loader script,
+# scripts/worktree_setup.sh and scripts/lint.sh when they exist, and each
+# makefile in incs, from <from> to <to>, at the same relative paths.
+project_copy() {
+    local i
+    mkdir -p "$2/scripts"
+    cp "$1/.env.local.example" "$2/"
+    for i in "$self" worktree_setup.sh lint.sh; do
+        if [ -f "$1/scripts/$i" ]; then cp "$1/scripts/$i" "$2/scripts/"; fi
+    done
+    copy_includes "$1" "$2"
+}
+
+# copy_includes <from> <to>: copy each makefile in incs from <from> to <to>,
+# at the same relative path.
+copy_includes() {
+    local f
+    for f in ${incs[@]+"${incs[@]}"}; do
+        case "$f" in */*) mkdir -p "$2/${f%/*}" ;; esac
+        cp "$1/$f" "$2/$f"
+    done
+}
+
+# project_has_target <dir> <target>: whether <dir>/Makefile, or a makefile in
+# incs under <dir>, has a rule line that names <target>.
+project_has_target() {
+    local f
+    for f in Makefile ${incs[@]+"${incs[@]}"}; do
+        if [ -f "$1/$f" ] && has_target "$1/$f" "$2"; then return 0; fi
+    done
+    return 1
+}
+
 # example_lists <example> <name>: whether <example> lists <name>, as check
 # reads it. The make checks use LINT_SKIP as a listed plain setting, and skip
 # that use in a project whose example does not list it.
@@ -579,8 +761,28 @@ EOF
     else fail "the Makefile's reserved names are the script's"; echo "        Makefile: $mk_reserved"; echo "        script:   $sc_reserved"; fi
 
     loader_tests "$tmp"
-    make_tests "$root" "$tmp"
-    renamed_tests "$root" "$tmp"
+    # The makefiles that Makefile includes, listed once from a throwaway
+    # copy; the make checks copy them along. When they cannot be listed, one
+    # FAIL line shows why, and the make checks, which would all fail on the
+    # missing makefiles, do not run.
+    local -a incs=()
+    local incs_mkdir="" incs_err=""
+    if [ -z "$mkcmd" ]; then
+        make_tests "$root" "$tmp"
+    else
+        discovery_tests
+        if included_makefiles "$root" > "$tmp/discover.out"; then
+            cat "$tmp/discover.out"
+            ok "the makefiles that Makefile includes are listed from a throwaway copy: ${#incs[@]}${incs_mkdir:+, with paths built from the directory of Makefile}"
+            make_tests "$root" "$tmp"
+            renamed_tests "$root" "$tmp"
+            split_tests "$root" "$tmp"
+        else
+            cat "$tmp/discover.out"
+            fail "the makefiles that Makefile includes could not be listed, so the make checks did not run"
+            printf '%s\n' "$incs_err" | sed 's/^/        /'
+        fi
+    fi
 
     if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL - $fails check(s) failed."; return 1; fi
     echo "RESULT: OK - $self self-test passed."
@@ -801,22 +1003,22 @@ rename_word() {
 }
 
 # renamed_copy <dir> <declare: yes|no> <data root> <repos list> <repo path>:
-# a copy of the project's Makefile, .env.local.example and scripts in <dir>,
-# with the three role variables renamed and every selftest= marker removed.
-# With yes, the renamed lines get markers again.
+# a copy of the project's Makefile, the makefiles it includes (incs),
+# .env.local.example and scripts in <dir>, with the three role variables
+# renamed and every selftest= marker removed. With yes, the renamed lines get
+# markers again.
 renamed_copy() {
-    local dir="$1" declare="$2" i line
+    local dir="$1" declare="$2" i line f
     local -a roles=(external-data-root related-repos example-repo) news=("$3" "$4" "$5") olds=()
     for i in 0 1 2; do olds+=("$(selftest_name "$root/.env.local.example" "${roles[$i]}")"); done
-    mkdir -p "$dir/scripts"
+    project_copy "$root" "$dir"
     cp "$root/Makefile" "$dir/"
-    for i in "$self" worktree_setup.sh lint.sh; do
-        if [ -f "$root/scripts/$i" ]; then cp "$root/scripts/$i" "$dir/scripts/"; fi
-    done
     sed -e 's/;[[:blank:]]*selftest=[A-Za-z-]*//' -e 's/[[:blank:]]*#[[:blank:]]*selftest=[A-Za-z-]*//' \
         "$root/.env.local.example" > "$dir/.env.local.example"
     for i in 0 1 2; do
-        rename_word "$dir/Makefile" "${olds[$i]}" "${news[$i]}"
+        for f in Makefile ${incs[@]+"${incs[@]}"}; do
+            rename_word "$dir/$f" "${olds[$i]}" "${news[$i]}"
+        done
         rename_word "$dir/.env.local.example" "${olds[$i]}" "${news[$i]}"
     done
     [ "$declare" = yes ] || return 0
@@ -833,7 +1035,8 @@ renamed_copy() {
 
 # Variables renamed as an adopting project might: the make checks take each
 # role's name from its selftest= marker in .env.local.example. Only the checks
-# that use the role variables run on the renamed copies.
+# that use the role variables run on the renamed copies. They use the
+# project's included makefiles, incs, which self_test lists.
 renamed_tests() {
     local root="$1" tmp="$2" n log want
     if [ -z "$mkcmd" ]; then return 0; fi
@@ -854,7 +1057,7 @@ renamed_tests() {
     n="$(renamed_fails undeclared no MYPROJ_DATA_ROOT MYPROJ_RELATED_REPOS MYPROJ_EXAMPLE_REPO)"
     log="$tmp/renamed-undeclared.log"
     want="FAIL  make setup-data links _data to a hostile path${newline}FAIL  make setup-related-repos links _repos/ex to a hostile path"
-    if has_target "$root/Makefile" post-image-assets; then
+    if project_has_target "$root" post-image-assets; then
         want="$want${newline}FAIL  make post-image-assets passes each IMAGES file as one quoted word"
     fi
     if [ "$(grep -o 'FAIL  .*' "$log")" = "$want" ] && grep -q 'warning: .*line 1 (PROJECT_EXTERNAL_DATA_ROOT); line 2 (PROJECT_EXAMPLE_REPO); line 3 (PROJECT_RELATED_REPOS)' "$log"; then
@@ -865,11 +1068,167 @@ renamed_tests() {
     else fail "PROJECT_ names without markers pass the role checks"; cat "$tmp/renamed-default.log"; fi
 }
 
+# loader_block_end <makefile>: the number of the line that ends the loader
+# block (the endif after export ENV_LOCAL_LOADED), or nothing.
+loader_block_end() {
+    awk '/^export ENV_LOCAL_LOADED$/ { seen = 1; next } seen && /^endif/ { print NR; exit }' "$1"
+}
+
+# discovery_tests: included_makefiles on fixtures. Each fixture has the
+# project's Makefile up to the end of the loader block, so that a setting in
+# a test .env.local can turn an include on.
+discovery_tests() {
+    local fx="$tmp/incs/p" fx2="$tmp/incs/q" fx3="$tmp/incs/r" fx4="$tmp/incs/s" fx5="$tmp/incs/t" n desc
+    local -a incs=()
+    local incs_mkdir="" incs_err=""
+    echo "make, the makefiles that Makefile includes:"
+    n="$(loader_block_end "$root/Makefile")"
+    if [ -z "$n" ]; then
+        fail "the lookup of included makefiles is tested: Makefile has no end of the loader block (export ENV_LOCAL_LOADED, then endif)"
+        return 0
+    fi
+    # A glob, a nested include, an absolute path inside the directory from
+    # $(CURDIR), a ./ path and a .. path to a file already read, a missing
+    # -include, an absolute path outside the directory, a path with a blank,
+    # and an include that only a setting turns on. The fixture's own
+    # .env.local would stop make, so it must not be read.
+    mkdir -p "$fx/mk/sub" "$fx/abs" "$fx/opt" "$fx/sp" "$fx/scripts"
+    cp "$script" "$fx/scripts/$self"
+    printf '# SELFTEST_FX_ROOT=   # path; selftest=external-data-root\n' > "$fx/.env.local.example"
+    {
+        head -n "$n" "$root/Makefile"
+        printf '%s\n' 'include mk/*.mk' 'include $(CURDIR)/abs/x.mk ./mk/b.mk mk/sub/../b.mk' '-include missing.mk' \
+            "include $tmp/incs/outside.mk" 'include sp/d\ e.mk' 'ifdef SELFTEST_FX_ROOT' 'include opt/cond.mk' 'endif'
+    } > "$fx/Makefile"
+    printf 'include ./mk/sub/c.mk\n' > "$fx/mk/a.mk"
+    : > "$fx/mk/b.mk"; : > "$fx/mk/sub/c.mk"; : > "$fx/abs/x.mk"; : > "$fx/opt/cond.mk"; : > "$fx/sp/d e.mk"
+    : > "$tmp/incs/outside.mk"
+    printf 'X := $(shell touch marker)\n' > "$fx/.env.local"
+    desc="the included makefiles are found through a glob, a nested include, \$(CURDIR) and a setting, once each, not outside the directory, and not from the project's .env.local"
+    if included_makefiles "$fx" > "$tmp/incs/p.out" && [ "${incs[*]-}" = "mk/a.mk mk/sub/c.mk mk/b.mk abs/x.mk opt/cond.mk" ] && [ -z "$incs_mkdir" ] && [ ! -e "$fx/marker" ]; then ok "$desc"
+    else fail "$desc"; echo "        got: ${incs[*]-} (paths from the directory of Makefile: ${incs_mkdir:-no}) $incs_err"; fi
+    if [ "$(grep -c 'NOTE  an included makefile.s path holds a blank, so the copies leave it out: sp/d e.mk$' "$tmp/incs/p.out")" = 1 ]; then ok "an included makefile whose path holds a blank is named once in a NOTE line and left out"
+    else fail "an included makefile whose path holds a blank is named once in a NOTE line and left out"; echo "        got: $(cat "$tmp/incs/p.out")"; fi
+    # Include paths built from the directory of Makefile.
+    mkdir -p "$fx2/mk"
+    : > "$fx2/.env.local.example"
+    printf 'include $(dir $(lastword $(MAKEFILE_LIST)))mk/*.mk\n' > "$fx2/Makefile"
+    : > "$fx2/mk/a.mk"
+    desc="include paths built from the directory of Makefile are found and recognized as such"
+    if included_makefiles "$fx2" >/dev/null && [ "${incs[*]-}" = mk/a.mk ] && [ "$incs_mkdir" = 1 ]; then ok "$desc"
+    else fail "$desc"; echo "        got: ${incs[*]-} (paths from the directory of Makefile: ${incs_mkdir:-no}) $incs_err"; fi
+    # A Makefile that make cannot read: false, with make's error.
+    mkdir -p "$fx3"
+    : > "$fx3/.env.local.example"
+    printf '$(error the fixture is broken)\n' > "$fx3/Makefile"
+    desc="a Makefile that make cannot read gives make's error"
+    if ! included_makefiles "$fx3" >/dev/null && grep -q 'the fixture is broken' <<<"$incs_err"; then ok "$desc"
+    else fail "$desc"; echo "        got: $incs_err"; fi
+    # Makefile.* and *.mak are copied too.
+    mkdir -p "$fx4/mk"
+    : > "$fx4/.env.local.example"
+    printf 'include Makefile.common mk/x.mak
+' > "$fx4/Makefile"
+    : > "$fx4/Makefile.common"; : > "$fx4/mk/x.mak"
+    desc="included makefiles named Makefile.* or ending in .mak are found"
+    if included_makefiles "$fx4" >/dev/null && [ "${incs[*]-}" = "Makefile.common mk/x.mak" ]; then ok "$desc"
+    else fail "$desc"; echo "        got: ${incs[*]-} $incs_err"; fi
+    # An included file with another name is not in the throwaway copy, so
+    # make cannot find it: false, naming the file.
+    mkdir -p "$fx5/cfg"
+    : > "$fx5/.env.local.example"
+    printf 'include cfg/settings.inc
+' > "$fx5/Makefile"
+    : > "$fx5/cfg/settings.inc"
+    desc="an included file that the copy does not hold gives an error naming it"
+    if ! included_makefiles "$fx5" >/dev/null && grep -q 'missing from the throwaway copy: cfg/settings.inc' <<<"$incs_err"; then ok "$desc"
+    else fail "$desc"; echo "        got: ${incs[*]-} $incs_err"; fi
+}
+
+# split_copy <dir> <include line>: a copy of the project's Makefile split as
+# a project might split it: Makefile keeps everything through the end of the
+# loader block and then the include line, which reads selftest-split/*.mk,
+# and selftest-split/rest.mk holds the rest, such as the setup-data target
+# and the derived name it uses. The makefiles that the project's Makefile
+# includes (incs), .env.local.example and the scripts are copied too. False
+# when Makefile has no end of the loader block to split after.
+split_copy() {
+    local dir="$1" n
+    n="$(loader_block_end "$root/Makefile")"
+    [ -n "$n" ] || return 1
+    project_copy "$root" "$dir"
+    mkdir -p "$dir/selftest-split"
+    { head -n "$n" "$root/Makefile"; printf '%s\n' "$2"; } > "$dir/Makefile"
+    tail -n "+$((n + 1))" "$root/Makefile" > "$dir/selftest-split/rest.mk"
+}
+
+# A project whose Makefile is split into included makefiles: every make check
+# runs on split copies, one whose include line is relative to the current
+# directory and one whose path is built from the directory of Makefile. The
+# lookup must find selftest-split/rest.mk there, each copy the checks make
+# must bring it along, and make must find it from every directory it runs in.
+# In the second copy, the checks that run make -f on a copy in a directory
+# whose name holds a blank are skipped.
+split_tests() {
+    local root="$1" tmp="$2" case n v line want t skipped desc f
+    local -a root_incs=(${incs[@]+"${incs[@]}"})
+    local root_mkdir="$incs_mkdir"
+    local -a incs=()
+    local incs_mkdir="" incs_err=""
+    if [ -z "$mkcmd" ]; then return 0; fi
+    echo "make, Makefile split after the loader block into an included makefile:"
+    for v in cwd mkdir; do
+        case "$v" in
+            cwd) line='include selftest-split/*.mk' desc="the include line relative to the current directory" want="$root_mkdir" ;;
+            mkdir) line='include $(dir $(lastword $(MAKEFILE_LIST)))selftest-split/*.mk' desc="the include path built from the directory of Makefile" want=1 ;;
+        esac
+        case="$tmp/split-$v"
+        incs=(${root_incs[@]+"${root_incs[@]}"})
+        if ! split_copy "$case" "$line"; then
+            fail "a split Makefile passes the make checks: Makefile has no end of the loader block (export ENV_LOCAL_LOADED, then endif) to split after"
+            return 0
+        fi
+        if included_makefiles "$case" > "$case.discover" && [ "${incs[0]-}" = selftest-split/rest.mk ] \
+            && [ "${#incs[@]}" = $((${#root_incs[@]} + 1)) ] && [ "$incs_mkdir" = "$want" ]; then
+            ok "the lookup finds selftest-split/rest.mk and the project's included makefiles in the split copy, $desc"
+        else
+            fail "the lookup finds selftest-split/rest.mk and the project's included makefiles in the split copy, $desc"
+            echo "        got: ${incs[*]-} (paths from the directory of Makefile: ${incs_mkdir:-no}) $incs_err"
+            continue
+        fi
+        mkdir -p "$case.t"
+        n="$(fails=0; make_tests "$case" "$case.t" > "$case.log" 2>&1; echo "$fails")"
+        if [ "$n" = 0 ] && grep -q 'ok    make setup-data links _data' "$case.log"; then
+            ok "Makefile split after the loader block, $desc, with the rest, setup-data included, in selftest-split/rest.mk, passes the make checks ($(grep -c '^  ok' "$case.log") of them)"
+        else
+            fail "Makefile split after the loader block, $desc, with the rest, setup-data included, in selftest-split/rest.mk, passes the make checks ($n failed)"
+            grep -v '^  ok' "$case.log"
+        fi
+        # A check is skipped only for a target that the project's makefiles
+        # lack, not for one that moved into the included makefile. This reads
+        # the files with has_target, not with project_has_target, which the
+        # make checks use to decide.
+        skipped=""
+        for t in $(sed -n 's/.*: neither Makefile nor a makefile it includes has a \([A-Za-z0-9_-]*\) target$/\1/p' "$case.log" | sort -u); do
+            for f in Makefile selftest-split/rest.mk ${root_incs[@]+"${root_incs[@]}"}; do
+                if has_target "$case/$f" "$t"; then skipped="$skipped $t"; break; fi
+            done
+        done
+        if [ -z "$skipped" ]; then ok "the split copy, $desc, skips no check for a target in the included makefile"
+        else fail "the split copy, $desc, skips no check for a target in the included makefile: skipped for$skipped"; fi
+        if [ "$v" = mkdir ]; then
+            n="$(grep -c 'SKIP  .*: the include lines build their paths from the directory of Makefile' "$case.log")"
+            if [ "$n" -gt 0 ]; then ok "the split copy, $desc, skips the $n checks that run make -f in a directory whose name holds a blank"
+            else fail "the split copy, $desc, skips the checks that run make -f in a directory whose name holds a blank"; fi
+        fi
+    done
+}
+
 # Run the real Makefile, in a throwaway copy, against hostile .env.local files.
 # loader_make_tests: the make checks of the loader block itself, which do not
 # use the role variables. make_tests calls it, with its helpers and variables.
 loader_make_tests() {
-    local nl base got args
+    local nl base got args desc
     out="$(mk help)"; rc=$?
     if [ "$rc" = 0 ]; then ok "make help without .env.local"; else fail "make help without .env.local"; echo "$out"; fi
     printf '# a comment\n\t# $(shell touch marker)\nLINT_SKIP=ruff\n' > "$mk/.env.local"
@@ -938,7 +1297,7 @@ exec '$(command -v mktemp)' "\$@"
 EOF
     chmod +x "$tmp/spy/mktemp"
     rm -rf "$tmp/mktmp" && mkdir -p "$tmp/mktmp"
-    out="$(cd "$mk" && env -i PATH="$tmp/spy:$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" env-probe 2>&1)"; rc=$?
+    out="$(mk_at "$mk" PATH="$tmp/spy:$PATH" -- env-probe)"; rc=$?
     if [ "$rc" = 0 ] && [ ! -e "$tmp/spy/called" ] && [ -z "$(find "$tmp/mktmp" -mindepth 1)" ]; then
         ok "no temporary file is written: mktemp does not run and make's TMPDIR stays empty"
     else fail "no temporary file is written: mktemp does not run and make's TMPDIR stays empty"; echo "        got (exit $rc): $out"; fi
@@ -968,71 +1327,73 @@ EOF
     fi
 
     # make -f from another directory: the Makefile's directory has a space,
-    # and the .env.local read is the current directory's.
-    mkdir -p "$tmp/m k/scripts" "$tmp/elsewhere" "$tmp/nospace/scripts"
-    cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/m k/"
-    cp "$mk/scripts/$self" "$tmp/m k/scripts/"
-    cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/nospace/"
-    cp "$mk/scripts/$self" "$tmp/nospace/scripts/"
+    # and the .env.local read is the current directory's. The checks with a
+    # blank in the directory name are skipped when the include lines build
+    # their paths from the directory of Makefile (plain_includes).
+    mkdir -p "$tmp/elsewhere"
+    mk_copy "$tmp/m k"
+    mk_copy "$tmp/nospace"
     printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/nospace/Makefile" env-probe 2>&1)"; rc=$?
+    out="$(mk_at "$tmp/elsewhere" -- -f "$tmp/nospace/Makefile" env-probe)"; rc=$?
     unlisted "make -f from another directory reads the current directory's .env.local" "$out" "$rc"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
-    unlisted "make -f with a space in the Makefile's directory reads the current directory's .env.local" "$out" "$rc"
+    desc="make -f with a space in the Makefile's directory reads the current directory's .env.local"
+    if plain_includes "$desc"; then
+        out="$(mk_at "$tmp/elsewhere" -- -f "$tmp/m k/Makefile" env-probe)"; rc=$?
+        unlisted "$desc" "$out" "$rc"
+    fi
     # Two spaces in a row, a makefile read first from MAKEFILES, and a wrapper
     # makefile that includes this one.
-    mkdir -p "$tmp/s  p/scripts"
-    cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/s  p/"
-    cp "$mk/scripts/$self" "$tmp/s  p/scripts/"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
-    unlisted "make -f with two spaces in a row in the Makefile's directory" "$out" "$rc"
+    mk_copy "$tmp/s  p"
+    desc="make -f with two spaces in a row in the Makefile's directory"
+    if plain_includes "$desc"; then
+        out="$(mk_at "$tmp/elsewhere" -- -f "$tmp/s  p/Makefile" env-probe)"; rc=$?
+        unlisted "$desc" "$out" "$rc"
+    fi
     : > "$tmp/elsewhere/first.mk"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" MAKEFILES=first.mk "$mkcmd" -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
-    unlisted "make -f with a space in the Makefile's directory and a makefile in MAKEFILES" "$out" "$rc"
+    desc="make -f with a space in the Makefile's directory and a makefile in MAKEFILES"
+    if plain_includes "$desc"; then
+        out="$(mk_at "$tmp/elsewhere" MAKEFILES=first.mk -- -f "$tmp/m k/Makefile" env-probe)"; rc=$?
+        unlisted "$desc" "$out" "$rc"
+    fi
     printf 'include %s/m\\ k/Makefile\n' "$tmp" > "$tmp/elsewhere/wrap.mk"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f wrap.mk env-probe 2>&1)"; rc=$?
-    unlisted "a wrapper makefile that includes a Makefile whose directory has a space" "$out" "$rc"
+    desc="a wrapper makefile that includes a Makefile whose directory has a space"
+    if plain_includes "$desc"; then
+        out="$(mk_at "$tmp/elsewhere" -- -f wrap.mk env-probe)"; rc=$?
+        unlisted "$desc" "$out" "$rc"
+    fi
     printf 'X := $(shell touch marker)\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
+    out="$(mk_at "$tmp/elsewhere" -- -f "$tmp/m k/Makefile" help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out" && [ ! -e "$tmp/elsewhere/marker" ]; then ok "make -f with a space in the Makefile's directory stops on a refused line"
     else fail "make -f with a space in the Makefile's directory stops on a refused line"; echo "        got (exit $rc): $out"; fi
     # A newline cannot be quoted for the loader's call, so make stops.
     nl="$tmp/n${newline}l"
-    mkdir -p "$nl/scripts"
-    cp "$mk/Makefile" "$mk/.env.local.example" "$nl/"
-    cp "$mk/scripts/$self" "$nl/scripts/"
+    mk_copy "$nl"
     printf 'LINT_SKIP=ruff\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$nl/Makefile" help 2>&1)"; rc=$?
+    out="$(mk_at "$tmp/elsewhere" -- -f "$nl/Makefile" help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'a makefile path holds a newline' <<<"$out"; then ok "a makefile path that holds a newline stops make"
     else fail "a makefile path that holds a newline stops make"; echo "        got (exit $rc): $out"; fi
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$nl/Makefile" help SHQ_NEWLINE= 2>&1)"; rc=$?
+    out="$(mk_at "$tmp/elsewhere" -- -f "$nl/Makefile" help SHQ_NEWLINE=)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'a makefile path holds a newline' <<<"$out"; then ok "SHQ_NEWLINE= on the command line does not turn off the newline check"
     else fail "SHQ_NEWLINE= on the command line does not turn off the newline check"; echo "        got (exit $rc): $out"; fi
     # A Makefile whose SHQ_NEWLINE is a plain define, which a command-line
     # value could empty, stops make.
-    mkdir -p "$tmp/plainnl/scripts"
-    sed 's/^override define SHQ_NEWLINE$/define SHQ_NEWLINE/' "$mk/Makefile" > "$tmp/plainnl/Makefile"
-    cp "$mk/.env.local.example" "$tmp/plainnl/"
-    cp "$mk/scripts/$self" "$tmp/plainnl/scripts/"
+    mk_copy "$tmp/plainnl" sed 's/^override define SHQ_NEWLINE$/define SHQ_NEWLINE/'
     printf 'LINT_SKIP=ruff\n' > "$tmp/plainnl/.env.local"
     if cmp -s "$mk/Makefile" "$tmp/plainnl/Makefile"; then
         fail "a Makefile whose SHQ_NEWLINE is a plain define stops make: Makefile has no override define SHQ_NEWLINE line to change"
     else
-        out="$(cd "$tmp/plainnl" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" help 2>&1)"; rc=$?
+        out="$(mk_at "$tmp/plainnl" -- help)"; rc=$?
         if [ "$rc" != 0 ] && grep -q 'SHQ_NEWLINE must be defined with override define' <<<"$out"; then ok "a Makefile whose SHQ_NEWLINE is a plain define stops make"
         else fail "a Makefile whose SHQ_NEWLINE is a plain define stops make"; echo "        got (exit $rc): $out"; fi
     fi
     # An empty override define SHQ_NEWLINE would turn the newline check off
     # as well: make stops.
-    mkdir -p "$tmp/emptynl/scripts"
-    awk '/^override define SHQ_NEWLINE$/ { print; skip = 1; next } skip && /^$/ { next } { skip = 0; print }' "$mk/Makefile" > "$tmp/emptynl/Makefile"
-    cp "$mk/.env.local.example" "$tmp/emptynl/"
-    cp "$mk/scripts/$self" "$tmp/emptynl/scripts/"
+    mk_copy "$tmp/emptynl" awk '/^override define SHQ_NEWLINE$/ { print; skip = 1; next } skip && /^$/ { next } { skip = 0; print }'
     printf 'LINT_SKIP=ruff\n' > "$tmp/emptynl/.env.local"
     if cmp -s "$mk/Makefile" "$tmp/emptynl/Makefile"; then
         fail "a Makefile whose SHQ_NEWLINE is empty stops make: Makefile has no override define SHQ_NEWLINE to empty"
     else
-        out="$(cd "$tmp/emptynl" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" help 2>&1)"; rc=$?
+        out="$(mk_at "$tmp/emptynl" -- help)"; rc=$?
         if [ "$rc" != 0 ] && grep -q 'SHQ_NEWLINE is empty' <<<"$out"; then ok "a Makefile whose SHQ_NEWLINE is empty stops make"
         else fail "a Makefile whose SHQ_NEWLINE is empty stops make"; echo "        got (exit $rc): $out"; fi
     fi
@@ -1063,15 +1424,16 @@ EOF
     # file, and make must stop rather than take the script from a relative
     # directory (b/ here). 4.x records the path as written and loads.
     local dolhome='dol$HOME b'
-    mkdir -p "$tmp/$dolhome/scripts" "$tmp/elsewhere/b/scripts"
-    cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/$dolhome/"
-    cp "$mk/scripts/$self" "$tmp/$dolhome/scripts/"
+    mkdir -p "$tmp/elsewhere/b/scripts"
+    mk_copy "$tmp/$dolhome"
     printf 'echo "OK %s=/p/evil"\n' "$data" > "$tmp/elsewhere/b/scripts/$self"
     printf '%s=/p/file\n' "$data" > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" -f "$tmp/$dolhome/Makefile" loader-probe 2>&1)"; rc=$?
-    if ! grep -qF '/p/evil' <<<"$out" && { { [ "$rc" = 0 ] && grep -qF 'data=[/p/file]' <<<"$out"; } || { [ "$rc" != 0 ] && grep -q 'no tail of MAKEFILE_LIST names a file' <<<"$out"; }; }; then
-        ok "a makefile path that make records differently, as with \$HOME in a directory name under 3.81, loads or stops, and never takes the script from another directory"
-    else fail "a makefile path that make records differently, as with \$HOME in a directory name under 3.81, loads or stops, and never takes the script from another directory"; echo "        got (exit $rc): $out"; fi
+    desc="a makefile path that make records differently, as with \$HOME in a directory name under 3.81, loads or stops, and never takes the script from another directory"
+    if plain_includes "$desc"; then
+        out="$(mk_at "$tmp/elsewhere" -- -f "$tmp/$dolhome/Makefile" loader-probe)"; rc=$?
+        if ! grep -qF '/p/evil' <<<"$out" && { { [ "$rc" = 0 ] && grep -qF 'data=[/p/file]' <<<"$out"; } || { [ "$rc" != 0 ] && grep -q 'no tail of MAKEFILE_LIST names a file' <<<"$out"; }; }; then ok "$desc"
+        else fail "$desc"; echo "        got (exit $rc): $out"; fi
+    fi
 
     echo "make, precedence and the environment of recipes:"
     printf '%s=/p/file\n' "$data" > "$mk/.env.local"
@@ -1150,12 +1512,8 @@ bash_env_tests() {
     # be_copy <dir> <filter command...>: a copy of the throwaway Makefile run
     # through the filter; false when the filter changed nothing.
     be_copy() {
-        local dir="$1"; shift
-        mkdir -p "$dir/scripts"
-        cp "$mk/.env.local.example" "$dir/"
-        cp "$mk/scripts/$self" "$dir/scripts/"
-        "$@" < "$mk/Makefile" > "$dir/Makefile"
-        ! cmp -s "$mk/Makefile" "$dir/Makefile"
+        mk_copy "$@"
+        ! cmp -s "$mk/Makefile" "$1/Makefile"
     }
     needs_shell() { sed -E '/^(override )?env_local\.cmd = /s/$/ ; :/'; }
     with_override() { echo 'override SHELL := /bin/bash'; needs_shell; }
@@ -1188,26 +1546,31 @@ bash_env_tests() {
         else printf 'X := $(shell touch marker)\n' > "$cwd/.env.local"; fi
         rm -f "$cwd/marker"
         case "$how" in
-            in) out="$(cd "$cwd" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$bash_env" "$mkcmd" "$@" loader-probe 2>&1)"; rc=$? ;;
-            f) out="$(cd "$cwd" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$bash_env" "$mkcmd" -f "$dir/Makefile" "$@" loader-probe 2>&1)"; rc=$? ;;
-            makefiles) out="$(cd "$cwd" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$bash_env" MAKEFILES=first.mk "$mkcmd" -f "$dir/Makefile" "$@" loader-probe 2>&1)"; rc=$? ;;
+            in) out="$(mk_at "$cwd" BASH_ENV="$bash_env" -- "$@" loader-probe)"; rc=$? ;;
+            f) out="$(mk_at "$cwd" BASH_ENV="$bash_env" -- -f "$dir/Makefile" "$@" loader-probe)"; rc=$? ;;
+            makefiles) out="$(mk_at "$cwd" BASH_ENV="$bash_env" MAKEFILES=first.mk -- -f "$dir/Makefile" "$@" loader-probe)"; rc=$? ;;
             wrap)
                 wrap="$cwd/wrap-$(basename "$dir" | tr ' ' _).mk"
                 printf 'include %s/Makefile\n' "${dir// /\\ }" > "$wrap"
-                out="$(cd "$cwd" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$bash_env" "$mkcmd" -f "$wrap" "$@" loader-probe 2>&1)"; rc=$? ;;
+                out="$(mk_at "$cwd" BASH_ENV="$bash_env" -- -f "$wrap" "$@" loader-probe)"; rc=$? ;;
         esac
         if [ "$expect" = load ]; then [ "$rc" = 0 ] && grep -qF "data=[/be/value] data-env=[/be/value]" <<<"$out"
         else [ "$rc" != 0 ] && [ ! -e "$cwd/marker" ]; fi
     }
     # be_case <description> <be_run args...>: the check must pass.
+    # Every copy here has a blank in its directory name, so a check that runs
+    # make -f on one (how other than in) is skipped when the include lines
+    # build their paths from the directory of Makefile (plain_includes).
     be_case() {
         local desc="$1"; shift
+        if [ "$3" != in ] && ! plain_includes "$desc"; then return 0; fi
         if be_run "$@"; then ok "$desc"; else fail "$desc"; echo "        got (exit $rc): $out"; fi
     }
     # be_control <description> <be_run args...>: the same check must fail on
     # a copy without the protection.
     be_control() {
         local desc="$1"; shift
+        if [ "$3" != in ] && ! plain_includes "control: $desc"; then return 0; fi
         if be_run "$@"; then fail "control: $desc, yet the check passed"; echo "        got (exit $rc): $out"
         else ok "control: $desc, and the check fails there"; fi
     }
@@ -1247,11 +1610,11 @@ make_tests() {
     data="$(selftest_name "$root/.env.local.example" external-data-root)"
     repos="$(selftest_name "$root/.env.local.example" related-repos)"
     repo="$(selftest_name "$root/.env.local.example" example-repo)"
-    mkdir -p "$mk/scripts"
-    cp "$root/Makefile" "$root/.env.local.example" "$mk/"
-    for name in "$self" worktree_setup.sh lint.sh; do
-        if [ -f "$root/scripts/$name" ]; then cp "$root/scripts/$name" "$mk/scripts/"; fi
-    done
+    # The makefiles that Makefile includes (incs, which the caller lists),
+    # such as mk/*.mk in a project that splits its Makefile, go along to this
+    # copy and to every other copy below.
+    project_copy "$root" "$mk"
+    cp "$root/Makefile" "$mk/"
     # Stands in for post_image_assets.sh: prints each argument in brackets.
     printf '#!/bin/sh\nfor a; do printf "[%%s]\\n" "$a"; done\n' > "$mk/scripts/echo_args.sh"
     # Stands in for run_pytest.sh: prints the PYTEST_WORKERS it gets.
@@ -1293,15 +1656,34 @@ EOF
         fi
     fi
 
-    # A clean environment, so the outer make's variables do not leak in.
-    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 "$mkcmd" "$@" 2>&1); }
-    # mkv <NAME=value...> -- <make args...>: mk with these names in make's
-    # environment.
-    mkv() {
+    # mk_at <dir> [NAME=value...] -- <make args...>: run make in <dir> in a
+    # clean environment, so the outer make's variables do not leak in, with
+    # these names added. Every make check goes through it. It first copies
+    # the included makefiles from the throwaway copy into <dir>, because make
+    # looks for a relative include in the current directory, and expands a
+    # glob in an include line, as in include mk/*.mk, there only: make -I
+    # <dir> is searched for a plain file name but not for a glob.
+    mk_at() {
+        local dir="$1"
         local -a vars=()
+        shift
         while [ "$1" != -- ]; do vars+=("$1"); shift; done
         shift
-        (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 "${vars[@]}" "$mkcmd" "$@" 2>&1)
+        if [ "$dir" != "$mk" ]; then copy_includes "$mk" "$dir"; fi
+        (cd "$dir" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 ${vars[@]+"${vars[@]}"} "$mkcmd" "$@" 2>&1)
+    }
+    mk() { mk_at "$mk" -- "$@"; }
+    # mkv <NAME=value...> -- <make args...>: mk with these names in make's
+    # environment.
+    mkv() { mk_at "$mk" "$@"; }
+    # plain_includes <description>: false, with a SKIP line, when the include
+    # lines build their paths from the directory of Makefile (incs_mkdir), for
+    # a check that runs make -f on a copy in a directory whose name holds a
+    # blank: make splits such an include path at the blank.
+    plain_includes() {
+        if [ -z "$incs_mkdir" ]; then return 0; fi
+        echo "  SKIP  $1: the include lines build their paths from the directory of Makefile, which make splits at the blank in this copy's directory"
+        return 1
     }
     # probe <description> <text...>: make exited 0 and printed each text.
     probe() {
@@ -1321,9 +1703,17 @@ EOF
         if [ -e "$mk/marker" ]; then fail "$1: code ran"; rm -f "$mk/marker"; else ok "$1: no code ran"; fi
     }
     needs() {  # needs <target> <description>: false, with a SKIP line, without <target>
-        if has_target "$mk/Makefile" "$1"; then return 0; fi
-        echo "  SKIP  $2: Makefile has no $1 target"
+        if project_has_target "$mk" "$1"; then return 0; fi
+        echo "  SKIP  $2: neither Makefile nor a makefile it includes has a $1 target"
         return 1
+    }
+    # mk_copy <dir> [filter command...]: a copy of the throwaway Makefile in
+    # <dir>, run through the filter when one is given, with the makefiles it
+    # includes, .env.local.example and the scripts.
+    mk_copy() {
+        local dir="$1"; shift
+        project_copy "$mk" "$dir"
+        if [ $# = 0 ]; then cp "$mk/Makefile" "$dir/"; else "$@" < "$mk/Makefile" > "$dir/Makefile"; fi
     }
     stops() {  # stops <description> <make args...>
         local desc="$1"; shift
@@ -1395,7 +1785,7 @@ EOF
     # count as the verdict.
     printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
     printf 'echo warning >&2\n' > "$tmp/bash_env"
-    out="$(cd "$mk" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 "$mkcmd" help 2>&1)"; rc=$?
+    out="$(mk_at "$mk" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 -- help)"; rc=$?
     if [ "$rc" = 0 ]; then ok "a warning on stderr does not stop make help"
     else fail "a warning on stderr does not stop make help"; echo "        got (exit $rc): $out"; fi
 
