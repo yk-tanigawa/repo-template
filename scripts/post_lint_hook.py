@@ -31,8 +31,9 @@ Commands chained with &&, ||, ;, | or newlines, subshells, $(...), backtick,
 <(...) and >(...) substitutions, bash -c scripts and eval are each checked, with
 the files that earlier parts of the outer command write. Heredoc bodies and
 quoted text are not commands, except that the $(...) and backtick substitutions
-in a heredoc body whose delimiter is not quoted run and are checked like any
-other, and except text that a shell runs as code (below). A << is read as a
+in a heredoc body whose delimiter is not quoted run (also inside $(( )) and as
+nested backticks) and are checked like any other, and except text that a shell
+runs as code (below). A << is read as a
 heredoc only when its delimiter starts with a letter, _ or a quote and it is
 outside (( )), $(( )) and the arguments of let; otherwise the text after it is
 read as commands. In a body whose delimiter is not quoted, a line that ends in
@@ -162,11 +163,44 @@ def _delim_quoted(src: str, op_end: int) -> bool:
     return any(ch in src[op_end:end] for ch in "'\"\\")
 
 
+def _backtick_end(text: str, k: int) -> int:
+    """Index of the unescaped backtick that closes the one at text[k]; a backslash escapes the
+    next character, as in `echo \\`date\\``."""
+    j = k + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+        elif text[j] == "`":
+            return j
+        else:
+            j += 1
+    raise ParseError("an unbalanced `")
+
+
+def _unescape_backticks(text: str) -> str:
+    """The command inside backticks as the shell reads it: \\\\, \\` and \\$ lose their backslash,
+    so an escaped backtick inside starts a nested substitution."""
+    return re.sub(r"\\([\\`$])", r"\1", text)
+
+
+def _arithmetic(text: str, k: int, e: int) -> bool:
+    """Whether the $( at text[k], closed at text[e], is $(( ... )) arithmetic: the inner ( closes
+    right before e. Otherwise, as in $((cmd) ), bash reads a command substitution that starts
+    with a subshell."""
+    if not text.startswith("$((", k):
+        return False
+    try:
+        return _match_paren(text, k + 2) == e - 1
+    except ParseError:
+        return False
+
+
 def _body_subs(text: str) -> List[Tuple[str, int, int]]:
     """The $(...) and backtick substitutions in the body of a heredoc whose delimiter is not quoted,
-    which run in the shell that reads the heredoc: (inner text, start, end) of each, with the range
-    covering $( and ) or the backticks. A backslash escapes the next character. When a
-    substitution does not close, the rest of the body is returned as one."""
+    which run in the shell that reads the heredoc: (command text, start, end) of each, with the
+    range covering $( and ) or the backticks. A backslash escapes the next character. The
+    substitutions inside $(( )) arithmetic are found too. When a substitution does not close, the
+    rest of the body is returned as one."""
     out: List[Tuple[str, int, int]] = []
     k = 0
     while k < len(text):
@@ -178,14 +212,17 @@ def _body_subs(text: str) -> List[Tuple[str, int, int]]:
                 e = _match_paren(text, k + 1)
             except ParseError:
                 return out + [(text[k + 2:], k, len(text))]
-            if not text.startswith("$((", k):
+            if _arithmetic(text, k, e):
+                out.extend((t, k + 3 + a, k + 3 + b) for t, a, b in _body_subs(text[k + 3:e - 1]))
+            else:
                 out.append((text[k + 2:e], k, e + 1))
             k = e + 1
         elif c == "`":
-            e = text.find("`", k + 1)
-            if e < 0:
-                return out + [(text[k + 1:], k, len(text))]
-            out.append((text[k + 1:e], k, e + 1))
+            try:
+                e = _backtick_end(text, k)
+            except ParseError:
+                return out + [(_unescape_backticks(text[k + 1:]), k, len(text))]
+            out.append((_unescape_backticks(text[k + 1:e]), k, e + 1))
             k = e + 1
         else:
             k += 1
@@ -265,8 +302,9 @@ def _script_spans(src: str, start: int, end: int, spans: List[Tuple[int, int]]) 
 
 
 def _backtick(src: str, j: int, spans: Optional[List[Tuple[int, int]]]) -> int:
-    """Index of the backtick that closes the one at src[j], adding its heredoc bodies to ``spans``."""
-    e = _close(src, j, "`")
+    """Index of the unescaped backtick that closes the one at src[j], adding its heredoc bodies to
+    ``spans``."""
+    e = _backtick_end(src, j)
     _inner_spans(src, j + 1, e, spans)
     return e
 
@@ -284,7 +322,7 @@ def _skip_heredocs(src: str, j: int, pending: List[Tuple[str, bool, Optional[int
     delimiter line is added to ``spans``, and to ``body_spans`` under the token index. In a body
     whose delimiter is not quoted, $(...) and backtick substitutions run: they are added to
     ``body_subs`` and left out of the ranges, so they stay in the fail-closed count; when a line
-    of such a body was joined with the next, the whole body stays.
+    of a body with substitutions was joined with the next, the whole body stays.
     """
     for delim, strip_tabs, tok, quoted in pending:
         start = j
@@ -449,11 +487,13 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
     def substitution(i: int) -> int:
         if src[i] in "$<>":
             e = _match_paren(src, i + 1, spans)
-            if not src.startswith("$((", i):
+            if src[i] == "$" and _arithmetic(src, i, e):
+                subs.extend((t, len(toks)) for t, _, _ in _body_subs(src[i + 3:e - 1]))
+            else:
                 subs.append((src[i + 2:e], len(toks)))
         else:
             e = _backtick(src, i, spans)
-            subs.append((src[i + 1:e], len(toks)))
+            subs.append((_unescape_backticks(src[i + 1:e]), len(toks)))
         word.append(src[i:e + 1])
         return e + 1
 
