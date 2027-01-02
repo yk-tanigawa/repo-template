@@ -47,7 +47,10 @@ It reports the pull request not ready unless:
   starts with "<!--" opens a block that runs to the line with "-->" (or
   the end of the post), and the text after that "-->" shows; elsewhere "<!-->" and "<!--->" are whole comments,
   and "<!--" hides text only when a "-->" follows before the next blank
-  line. A "<!--" inside a code span on the same line opens nothing. The
+  line. Lines that end a paragraph in CommonMark (a heading, fence, quote,
+  list item, thematic break) do not end an inline comment here, so it can
+  hide a record GitHub shows or show one it hides; matching GitHub's
+  paragraph rules by hand is not attempted. A "<!--" inside a code span on the same line opens nothing. The
   check confirms that a record exists and names the head; it cannot tell
   who reviewed.
 - test-line: the latest record, when it is at the head, has a test line
@@ -62,7 +65,10 @@ It reports the pull request not ready unless:
   be indented by up to three spaces more than the item's marker and the
   spaces after it. The item ends at a line indented less than that which
   follows a blank line, or is a fence, an HTML block, a list item, a
-  quote, or a heading. Any
+  quote, an ATX heading ("#" to "######" then a space or the end; "#5" is
+  not one), or a thematic break (three or more "*", "-" or "_", with
+  spaces between allowed). A break or a "---" setext underline indented to
+  the item's content is inside the item, and the item lasts. Any
   other status, such as "failed", does not count ("passed" in any case
   does). One test line that says passed at the head is enough when there
   are several. The targets and the text after the sha, such as known
@@ -122,6 +128,11 @@ TEST_LINE = re.compile(LEAD + r"(?P<targets>[*_`]*make [^:;]*?):\s*(?P<status>[^
 # The list marker of a record line and the spaces after it: a test line may be
 # indented by this much more than LEAD allows, as a continuation of the item.
 LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)]) +")
+# A thematic break: three or more of one of "*", "-" or "_", with spaces or tabs between
+# and after, after up to three spaces. Mixed characters make no break.
+THEMATIC_BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+# An ATX heading: one to six "#", then a space, a tab or the end of the line.
+ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 # An HTML block of CommonMark's type 2: a line that starts with "<!--", after up
 # to three spaces. It runs to the first line that contains "-->".
@@ -264,8 +275,13 @@ def review_records(pr):
             # The list item ends at a line indented less than its content that is not a
             # lazy continuation: one after a blank line, a fence or HTML block, a new list
             # item, a quote, or a heading.
+            # A thematic break less indented than the content ends it, with no blank line
+            # needed: it cannot continue a paragraph. Indented to the content, it is inside the
+            # item, as a break or a setext underline, and the item lasts.
             if indent and lead < indent and (block or blank or LIST_ITEM.match(line)
-                                             or line.lstrip().startswith((">", "#"))):
+                                             or line.lstrip().startswith(">")
+                                             or ATX_HEADING.match(line)
+                                             or THEMATIC_BREAK.match(line)):
                 indent = 0
             blank = False
             if block:
@@ -784,6 +800,26 @@ def self_test():
             run(f"once {ender.strip()!r} ends the list item, a test line indented four spaces "
                 f"does not count", _pr(f"- {rec}{ender}\n    {tested}"), _cmp(), want_status=1,
                 want=[no_test])
+        for brk in ("***", "---", "___", "* * *", "- - -", "_ _ _", "- - - -", " ***", "***  "):
+            run(f"a thematic break {brk!r} ends a list item, so a test line indented four "
+                f"spaces after it does not count", _pr(f"- {rec}\n{brk}\n    {tested}"),
+                _cmp(), want_status=1, want=[no_test])
+            run(f"a thematic break {brk!r} after a blank line ends a list item too",
+                _pr(f"- {rec}\n\n{brk}\n    {tested}"), _cmp(), want_status=1, want=[no_test])
+        run("a test line at the left margin after a thematic break still counts",
+            _pr(f"- {rec}\n***\n{tested}"), _cmp(), want=[ready])
+        for near in ("**", "*-*", "_-_", "-- ", "--", "#5 done", "#hashtag"):
+            run(f"{near!r} at the left margin is no thematic break or heading, so it does not "
+                f"end a list item", _pr(f"- {rec}\n{near}\n    {tested}"), _cmp(), want=[ready])
+        run("a --- under a record that is not a list item is a setext underline, and the test "
+            "line after it counts", _pr(f"{rec}\n---\n{tested}"), _cmp(), want=[ready])
+        run("a --- indented to a list item's content is a setext underline in the item, which "
+            "lasts", _pr(f"- {rec}\n  more words\n  ---\n     {tested}"), _cmp(), want=[ready])
+        run("a *** indented to a list item's content is a break inside the item, which lasts",
+            _pr(f"- {rec}\n  ***\n     {tested}"), _cmp(), want=[ready])
+        run("a list item that is not a break, such as '- text' or '*text*', is not ended by "
+            "the break rule", _pr(f"- {rec}\n  - note\n  *note*\n     {tested}"), _cmp(),
+            want=[ready])
         run("a test line indented more than three spaces past a list item's content is code",
             _pr(f"- {rec}\n      {tested}"), _cmp(), want_status=1, want=[no_test])
         run("a record at an old sha gets no test-line finding",
