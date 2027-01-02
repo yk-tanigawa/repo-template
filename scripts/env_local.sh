@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # env_local.sh -- check that .env.local holds only plain settings, before
-# Makefile includes it. See docs/local-development.md ("Environment Files").
+# Makefile includes it, or load its settings for make. See
+# docs/local-development.md ("Environment Files") and docs/env-local-loader.md.
 #
 # Usage:
 #   scripts/env_local.sh <file> <example>         check <file> against <example>
 #   scripts/env_local.sh --copy <file> <example>  the same, as Makefile runs it
+#   scripts/env_local.sh --make <file> <example>  loader mode (see below)
 #   scripts/env_local.sh --self-test              run the fixture test
 #
 # Makefile includes .env.local as make code and exports its variables to every
@@ -18,7 +20,7 @@
 # - NAME=value, with NAME at the start of the line, optional blanks before the
 #   `=`, and only a plain `=` (not :=, ::=, +=, ?= or !=).
 # NAME must not be a name make reserves (MAKE*, MFLAGS, GNUMAKEFLAGS, SHELL,
-# VPATH, CURDIR, SUFFIXES) or a make directive word. A listed NAME is one that
+# VPATH, GPATH, CURDIR, SUFFIXES) or a make directive word. A listed NAME is one that
 # appears in <example> on a line that starts with NAME= or # NAME=.
 #
 # Values: a path variable, one whose line in <example> has a trailing comment
@@ -51,12 +53,29 @@
 # the value. Comments belong on their own line. ENV_LOCAL_QUIET=1 skips the
 # warning; Makefile sets it in a recursive make, so it prints once.
 #
+# Loader mode, --make: the same check, except that a path value may end in
+# blanks. It prints one line to stdout: the refusal line above when a line is
+# refused, or OK followed by one NAME=value word for each listed name that
+# <file> sets. The value is the one make's include gives, with the blanks at
+# its end, before a comment or at the end of the line, removed: it starts
+# after the = and its leading blanks, and ends at the first # that is not
+# escaped. In a run of backslashes directly before a #, half of them are kept
+# (rounded down), and the # is part of the value when the run is odd and
+# starts a comment when it is even. Other backslashes and quotes stay. A value
+# that then ends in a backslash, as from a\\#b or `/a\  # c`, is refused as
+# "path value ends in a backslash". When a name is set twice, the last line
+# wins. In each value, % is written %25 and a space %20. Unlisted names are
+# left out and named on stderr by line, never with a value, unless
+# ENV_LOCAL_QUIET=1. The warning about trailing spaces is not given, as the
+# loader removes them.
+#
 # Exit status: 0 for OK and UNLISTED, 1 otherwise, 2 on a usage error.
 
 set -uo pipefail
 export LC_ALL=C
 
-usage() { sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; }
+# The header comment, from line 2 to the first line that is not a comment.
+usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; }
 
 assign_re='^([A-Za-z_][A-Za-z0-9_]*)[[:blank:]]*=(.*)$'
 operator_re='^[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(::?|[+?!])='
@@ -70,12 +89,15 @@ control_re='[[:cntrl:]]'
 # The value make reads, before its first # that no backslash escapes, as group
 # 1; group 3 is that # or nothing.
 make_value_re='^(([^#\\]|\\.)*)(#|$)'
+# The text before the first #, less the run of backslashes directly before
+# it, as group 1; that run as group 3; the text after the # as group 4.
+hash_run_re='^(([^#]*[^#\\])?)(\\*)#(.*)$'
 newline=$'\n'
 tab=$'\t'
 
 reserved_name() {
     case "$1" in
-        MAKE*|MFLAGS|GNUMAKEFLAGS|SHELL|VPATH|CURDIR|SUFFIXES) return 0 ;;
+        MAKE*|MFLAGS|GNUMAKEFLAGS|SHELL|VPATH|GPATH|CURDIR|SUFFIXES) return 0 ;;
         include|sinclude|override|export|unexport|define|endef|undefine) return 0 ;;
         ifdef|ifndef|ifeq|ifneq|else|endif|vpath|private|load) return 0 ;;
     esac
@@ -93,6 +115,30 @@ path_value_reason() {
     fi
 }
 
+# loader_value <raw value>: set lv to the value loader mode gives for the text
+# after the =, as the header describes. It sets a variable rather than
+# printing, as path_value_reason does.
+loader_value() {
+    local rest="$1" run
+    lv=""
+    rest="${rest#"${rest%%[![:blank:]]*}"}"
+    while [[ $rest =~ $hash_run_re ]]; do
+        run="${BASH_REMATCH[3]}"
+        lv="$lv${BASH_REMATCH[1]}${run:0:$((${#run} / 2))}"
+        rest="${BASH_REMATCH[4]}"
+        if [ $((${#run} % 2)) = 0 ]; then rest=""; break; fi
+        lv="$lv#"
+    done
+    lv="$lv$rest"
+    lv="${lv%"${lv##*[![:blank:]]}"}"
+}
+
+# unlisted_warning <lines>: the warning loader mode prints on stderr for
+# unlisted names, given as "line N (NAME); line M (NAME)".
+unlisted_warning() {
+    printf '%s\n' "warning: .env.local.example does not list the names on these .env.local lines, so they are left out: $1. They may belong to a newer branch; see \"The .env.local Format\" in docs/local-development.md"
+}
+
 # write_copy <text>: write <text> to a new owner-only file; print its path.
 # The text is the lines the check read, so a change to the file after the
 # check does not reach the copy.
@@ -108,20 +154,21 @@ write_copy() {
     echo "$copy"
 }
 
+# check <mode> <file> <example>: mode is plain, copy (--copy) or make (--make).
 check() {
     local copy_mode="$1" file="$2" example="$3"
     local listed="$newline" paths="$newline" kept=""
-    local line name value chunk newlines n i why copy out="" unlisted="" drop warned=""
-    local -a reasons=()
+    local line name value chunk newlines n i why copy out="" unlisted="" drop warned="" keep found lv enc
+    local -a reasons=() set_names=() set_values=()
 
     note() { [ -n "${reasons[$1]:-}" ] || reasons[$1]="$2"; }
 
     if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-        echo "cannot read the settings file $file"
+        printf '%s\n' "cannot read the settings file $file"
         return 1
     fi
     if [ ! -f "$example" ] || [ ! -r "$example" ]; then
-        echo "cannot read the example file $example"
+        printf '%s\n' "cannot read the example file $example"
         return 1
     fi
 
@@ -148,7 +195,7 @@ check() {
     n=0
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
-        drop=""
+        drop="" keep=""
         if [[ $line == *$'\r'* ]]; then
             note "$n" "carriage return"
         elif [[ $line =~ ^[[:blank:]]*$ ]]; then
@@ -176,31 +223,69 @@ check() {
                     "a trailing backslash") note "$n" "path value ends in a backslash" ;;
                 esac
                 # make keeps the blanks at the end of a value, before a
-                # comment or not. Blanks alone make an empty value.
-                if [ -z "$why" ] && [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
+                # comment or not. Blanks alone make an empty value. Loader
+                # mode removes them instead.
+                if [ -z "$why" ] && [ "$copy_mode" != make ] && [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
                     if [ -n "${BASH_REMATCH[3]}" ]; then note "$n" "path value ends in spaces before a comment"
                     else note "$n" "path value ends in spaces"; fi
                 fi
+                [ -n "$why" ] || keep=1
             elif ! [[ $value =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
-            elif [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
-                # Not refused, as such files work today; make keeps the
-                # blanks, before a comment or at the end of the line.
-                warned="$warned${warned:+; }line $n ($name)"
+            else
+                keep=1
+                if [ "$copy_mode" != make ] && [[ $value =~ $make_value_re ]] && [[ ${BASH_REMATCH[1]} == *[^[:blank:]]*[[:blank:]] ]]; then
+                    # Not refused, as such files work today; make keeps the
+                    # blanks, before a comment or at the end of the line.
+                    warned="$warned${warned:+; }line $n ($name)"
+                fi
+            fi
+            # Loader mode: the value of an accepted listed setting. A value
+            # that ends in a backslash by make's rule, as from a\\#b, is
+            # refused as the check refuses a raw one; only a path value can
+            # hold a backslash. A name set again keeps its place and takes
+            # the new value.
+            if [ -n "$keep" ] && [ "$copy_mode" = make ]; then
+                loader_value "$value"
+                if [[ $lv == *\\ ]]; then
+                    note "$n" "path value ends in a backslash"
+                else
+                    found=""
+                    for i in "${!set_names[@]}"; do
+                        if [ "${set_names[$i]}" = "$name" ]; then set_values[$i]="$lv"; found=1; break; fi
+                    done
+                    if [ -z "$found" ]; then set_names+=("$name"); set_values+=("$lv"); fi
+                fi
             fi
         elif [[ $line =~ $operator_re ]]; then
             note "$n" "only a plain = is allowed"
         else
             note "$n" "not a NAME=value setting, a comment or a blank line"
         fi
-        # The copy make includes: these lines, with unlisted ones blanked.
-        if [ -n "$drop" ]; then kept="$kept$newline"; else kept="$kept$line$newline"; fi
+        # The copy make includes with --copy: these lines, with unlisted ones
+        # blanked.
+        if [ "$copy_mode" = copy ]; then
+            if [ -n "$drop" ]; then kept="$kept$newline"; else kept="$kept$line$newline"; fi
+        fi
     done < "$file"
 
     # ENV_LOCAL_QUIET=1, set by Makefile in a recursive make, skips the
     # warning so it prints once.
     if [ -n "$warned" ] && [ "${ENV_LOCAL_QUIET:-}" != 1 ]; then
         echo "warning: .env.local has values that end in spaces, which make keeps as part of the value, so a number or name can fail in a recipe. Delete the spaces, and put each comment on its own line, not after the value; see \"The .env.local Format\" in docs/local-development.md: $warned" >&2
+    fi
+    if [ "${#reasons[@]}" = 0 ] && [ "$copy_mode" = make ]; then
+        if [ -n "$unlisted" ] && [ "${ENV_LOCAL_QUIET:-}" != 1 ]; then
+            unlisted_warning "$unlisted" >&2
+        fi
+        out=OK
+        for i in "${!set_names[@]}"; do
+            enc="${set_values[$i]//%/%25}"
+            out="$out ${set_names[$i]}=${enc// /%20}"
+        done
+        # printf, not echo: echo in POSIX mode reads \\ and \c as escapes.
+        printf '%s\n' "$out"
+        return 0
     fi
     if [ "${#reasons[@]}" = 0 ] && [ -z "$unlisted" ]; then
         echo OK
@@ -221,7 +306,7 @@ check() {
     for i in "${!reasons[@]}"; do
         out="$out${out:+; }line $i (${reasons[$i]})"
     done
-    echo "$out"
+    printf '%s\n' "$out"
     return 1
 }
 
@@ -288,7 +373,17 @@ selftest_marker_problems() {
 
 self_test() {
     local script root tmp out rc fails=0 hostile i warn n
+    # The make the make checks run: ENV_LOCAL_MAKE, which make check-env-local
+    # sets to the make that runs it, or make. It is resolved to an absolute
+    # path once, before any check changes directory; empty when not found.
+    local mkname="${ENV_LOCAL_MAKE:-make}" mkcmd
+    mkcmd="$(command -v -- "$mkname" 2>/dev/null)" || mkcmd=""
+    case "$mkcmd" in /*|"") ;; *) mkcmd="$PWD/$mkcmd" ;; esac
+    [ -x "$mkcmd" ] || mkcmd=""
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    # The script's own file name, so a renamed copy still tests itself.
+    local self
+    self="$(basename "$script")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
         echo "RESULT: FAIL - could not create a temporary directory."; return 1
@@ -300,7 +395,9 @@ self_test() {
     fail() { echo "  FAIL  $1"; fails=$((fails + 1)); }
     # run <env-file> [example]: check a file; sets out and rc.
     # Warnings go to stderr, so out holds only the verdict; warn holds stderr.
-    run() { out="$(bash "$script" "$1" "${2:-$tmp/example}" 2>"$tmp/err")"; rc=$?; warn="$(cat "$tmp/err")"; }
+    # ENV_LOCAL_QUIET is cleared, so a value exported in the caller's shell
+    # does not hide the warnings the checks look for.
+    run() { out="$(env -u ENV_LOCAL_QUIET bash "$script" "$1" "${2:-$tmp/example}" 2>"$tmp/err")"; rc=$?; warn="$(cat "$tmp/err")"; }
     # expect_warning <description> <exact warning, or "" for none>
     expect_warning() {
         if [ "$warn" = "$2" ]; then ok "$1"
@@ -309,7 +406,7 @@ self_test() {
     # expect <description> <exact output>: also wants exit 1 for a refusal.
     expect() {
         local want_rc=1
-        case "$2" in OK|UNLISTED*) want_rc=0 ;; esac
+        case "$2" in OK|"OK "*|UNLISTED*) want_rc=0 ;; esac
         if [ "$out" = "$2" ] && [ "$rc" = "$want_rc" ]; then ok "$1"
         else fail "$1"; echo "        got (exit $rc): $out"; echo "        want: $2"; fi
     }
@@ -358,7 +455,7 @@ EOF
     run "$tmp/no-such-file"; expect "a missing file" "cannot read the settings file $tmp/no-such-file"
     : > "$tmp/env"; run "$tmp/env" "$tmp/no-such-example"
     expect "a missing example" "cannot read the example file $tmp/no-such-example"
-    out="$(bash "$script" "$tmp/env" 2>&1)"; rc=$?
+    out="$(env -u ENV_LOCAL_QUIET bash "$script" "$tmp/env" 2>&1)"; rc=$?
     if [ "$rc" = 2 ]; then ok "one argument is a usage error"; else fail "one argument is a usage error"; fi
 
     echo "names:"
@@ -505,11 +602,12 @@ EOF
     if example_lists "$tmp/lists" LINT_SKIP && ! example_lists "$tmp/lists-not" LINT_SKIP; then ok "example_lists finds # NAME= and not a longer name or NAME= in text"
     else fail "example_lists finds # NAME= and not a longer name or NAME= in text"; fi
 
+    loader_tests "$tmp"
     make_tests "$root" "$tmp"
     renamed_tests "$root" "$tmp"
 
     if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL - $fails check(s) failed."; return 1; fi
-    echo "RESULT: OK - env_local.sh self-test passed."
+    echo "RESULT: OK - $self self-test passed."
 }
 
 # --copy: the copy make includes when some names are unlisted.
@@ -518,7 +616,7 @@ copy_tests() {
     mkdir -p "$tmp/td" "$tmp/t d"
     # copy_run <TMPDIR>: check $tmp/env with --copy; sets out, rc and copy.
     copy_run() {
-        out="$(TMPDIR="$1" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
+        out="$(env -u ENV_LOCAL_QUIET TMPDIR="$1" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
         [[ $out =~ $re ]] && copy="${BASH_REMATCH[1]}"
     }
     printf 'PLAIN=a\nNEW_ROOT=/SECRET y\n# c\nNEW_FLAG=SECRET\nROOT=/b' > "$tmp/env"
@@ -551,13 +649,204 @@ exec '$(command -v mktemp)' "\$@"
 EOF
     chmod +x "$tmp/stub/mktemp"
     printf 'PLAIN=a\nNEW_ROOT=/SECRET y\n# c\nNEW_FLAG=SECRET\nROOT=/b\n' > "$tmp/env"
-    out="$(PATH="$tmp/stub:$PATH" TMPDIR="$tmp/td" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
+    out="$(env -u ENV_LOCAL_QUIET PATH="$tmp/stub:$PATH" TMPDIR="$tmp/td" bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?; copy=""
     [[ $out =~ $re ]] && copy="${BASH_REMATCH[1]}"
     if [ "$rc" = 0 ] && [ -n "$copy" ] && [ "$(cat "$copy")" = "$(printf 'PLAIN=a\n\n# c\n\nROOT=/b')" ]; then ok "a line added to the file after the check does not reach the copy"
     else fail "a line added to the file after the check does not reach the copy"; echo "        got (exit $rc): $out"; fi
     [ -n "$copy" ] && rm -f "$copy"
     if [ -z "$(find "$tmp/td" "$tmp/t d" -mindepth 1)" ]; then ok "no copy is left in TMPDIR"
     else fail "no copy is left in TMPDIR"; find "$tmp/td" "$tmp/t d" -mindepth 1; fi
+}
+
+# --make, the loader. Each positive case is one .env.local line and the value
+# the loader must give for it, as bytes.
+loader_tests() {
+    local tmp="$1" lt="$1/loader" i want got bad h ul
+    local -a cn=() ck=() cl=() cw=()
+    mkdir -p "$lt"
+    # lrun <env-file> [example]: run --make; sets out, rc and warn.
+    lrun() { out="$(env -u ENV_LOCAL_QUIET bash "$script" --make "$1" "${2:-$lt/example}" 2>"$lt/err")"; rc=$?; warn="$(cat "$lt/err")"; }
+    # add_case <name> <path|plain> <line> <value>
+    add_case() { cn+=("$1"); ck+=("$2"); cl+=("$3"); cw+=("$4"); }
+    # A name set twice: this first line, and DUP=second at the end.
+    add_case DUP plain 'DUP=first' 'second'
+    add_case PL plain 'PL=abc' 'abc'
+    add_case PBN plain 'PBN = v' 'v'
+    add_case PLEAD plain 'PLEAD=   x  y' 'x  y'
+    add_case PCT plain 'PCT=50%' '50%'
+    add_case P20 plain 'P20=a%20b' 'a%20b'
+    add_case P25 plain 'P25=%25%2520%' '%25%2520%'
+    add_case PEMPTY plain 'PEMPTY=' ''
+    add_case PEQ plain 'PEQ=a=b==c' 'a=b==c'
+    add_case PALL plain 'PALL=A-Za-z0-9 _./:@%+,=~-' 'A-Za-z0-9 _./:@%+,=~-'
+    add_case PYTEST_WORKERS plain 'PYTEST_WORKERS=4   # c' '4'
+    add_case GIT_CLEANUP_BASE plain 'GIT_CLEANUP_BASE=upstream/trunk   # c' 'upstream/trunk'
+    add_case PTRAIL plain 'PTRAIL=a b   ' 'a b'
+    add_case PHASH plain 'PHASH=a# c' 'a'
+    add_case PCOMM plain 'PCOMM=   # c' ''
+    add_case RSP path 'RSP=/My  Box/data' '/My  Box/data'
+    h="/data/My Box (2025)/it's \`x\`; \"q\" & | <x> * ? [a] {b} ! ^ ~ 日本語のフォルダ"
+    add_case RHOST path "RHOST=$h" "$h"
+    add_case RCOMM path 'RCOMM=/a/b   # c' '/a/b'
+    add_case RTRAIL path 'RTRAIL=/a b/c   ' '/a b/c'
+    add_case RPCT path 'RPCT=/a/100% done/%20/%25 x' '/a/100% done/%20/%25 x'
+    add_case REMPTY path 'REMPTY=' ''
+    add_case RCOMMONLY path 'RCOMMONLY=      # a comment' ''
+    add_case RLEAD path 'RLEAD=   /a b' '/a b'
+    add_case BS1 path 'BS1=a\#b' 'a#b'
+    add_case BS3 path 'BS3=a\\\#b' 'a\#b'
+    add_case BS5 path 'BS5=a\\\\\#b' 'a\\#b'
+    add_case BS6 path 'BS6=a\\b' 'a\\b'
+    add_case BS7 path 'BS7=/a\b/c d\e' '/a\b/c d\e'
+    add_case BS8 path 'BS8=/x \#y  # c' '/x #y'
+    add_case BS9 path 'BS9=\#a\#b\\\#c #d' '#a#b\#c'
+    # Lines whose value, by make's rule, ends in a backslash: loader mode
+    # refuses them, as the check refuses a raw trailing backslash. Each is
+    # <name> <line> <the value make's include gives, less blanks at the end>.
+    local -a bn=(BR1 BR2 BR3) bl=('BR1=a\\#b' 'BR2=a\\\\#b' 'BR3=/a\  # c') bw=('a\' 'a\\' '/a\')
+
+    printf '# Loader fixture example.\n# UNSET=   # path\n# BR1=   # path\n# BR2=   # path\n# BR3=   # path\n' > "$lt/example"
+    printf '%s\n' "${bl[@]}" > "$lt/settings-bs"
+    : > "$lt/settings"
+    for i in "${!cn[@]}"; do
+        if [ "${ck[$i]}" = path ]; then printf '# %s=   # path\n' "${cn[$i]}"; else printf '# %s=\n' "${cn[$i]}"; fi >> "$lt/example"
+        printf '%s\n' "${cl[$i]}" >> "$lt/settings"
+    done
+    printf 'DUP=second\n' >> "$lt/settings"
+
+    echo "loader mode (--make):"
+    want=OK
+    for i in "${!cn[@]}"; do
+        got="${cw[$i]//%/%25}"
+        want="$want ${cn[$i]}=${got// /%20}"
+    done
+    lrun "$lt/settings"
+    expect "prints OK and one encoded NAME=value word per setting, in the order names first appear" "$want"
+    expect_warning "prints nothing on stderr for listed settings, also for values that end in blanks" ""
+    if [[ " $out " != *" UNSET="* ]] && [ "$(grep -o ' DUP=[^ ]*' <<<"$out")" = " DUP=second" ]; then ok "a listed name .env.local does not set prints no word; a name set twice prints one word, the last value"
+    else fail "a listed name .env.local does not set prints no word; a name set twice prints one word, the last value"; echo "        got: $out"; fi
+
+    printf 'PLAIN=a\nNEW_ROOT=/SECRET/My Box (1) `x`; & y\n# c\nNEW_FLAG = SECRET\nROOT=/b\n' > "$lt/env"
+    lrun "$lt/env" "$tmp/example"
+    expect "unlisted names are left out of stdout" "OK PLAIN=a ROOT=/b"
+    ul="$(unlisted_warning "line 2 (NEW_ROOT); line 4 (NEW_FLAG)")"
+    if [[ $ul != *".env.local.example does not list"*": line 2 (NEW_ROOT); line 4 (NEW_FLAG). "* ]]; then ul="unlisted_warning does not name the lines: $ul"; fi
+    expect_warning "unlisted names are named on stderr with their lines" "$ul"
+    no_secret "unlisted names in loader mode"
+    out="$(ENV_LOCAL_QUIET=1 bash "$script" --make "$lt/env" "$tmp/example" 2>"$lt/err")"; rc=$?; warn="$(cat "$lt/err")"
+    if [ "$out" = "OK PLAIN=a ROOT=/b" ] && [ "$rc" = 0 ] && [ -z "$warn" ]; then ok "ENV_LOCAL_QUIET=1 skips the unlisted-name warning in loader mode"
+    else fail "ENV_LOCAL_QUIET=1 skips the unlisted-name warning in loader mode"; echo "        got (exit $rc): $out / $warn"; fi
+    printf 'ROOT=/a/b    # c\nROOT2=x\n' > "$lt/env"
+    printf '# ROOT=  # path\n' > "$lt/example-root"
+    run "$lt/env" "$lt/example-root"
+    expect "the check refuses that path value" "line 1 (path value ends in spaces before a comment)"
+    lrun "$lt/env" "$lt/example-root"
+    if [ "$out" = "OK ROOT=/a/b" ] && [ "$rc" = 0 ] && [[ $warn == *"line 2 (ROOT2)"* ]]; then ok "a path value with blanks before a comment, refused by the check, loads with the blanks removed"
+    else fail "a path value with blanks before a comment, refused by the check, loads with the blanks removed"; echo "        got (exit $rc): $out / $warn"; fi
+
+    # The output is printed with printf: an echo in POSIX mode would read
+    # \\ and \c in a value as escapes.
+    printf '# R=  # path\n' > "$lt/example-r"
+    printf 'R=/a\\\\b\\cd/e\n' > "$lt/env"
+    out="$(env -u ENV_LOCAL_QUIET POSIXLY_CORRECT=1 bash "$script" --make "$lt/env" "$lt/example-r" 2>&1)"; rc=$?
+    want='OK R=/a\\b\cd/e'
+    if [ "$out" = "$want" ] && [ "$rc" = 0 ]; then ok "with POSIXLY_CORRECT=1, a value holding \\\\ and \\c is printed as it is"
+    else fail "with POSIXLY_CORRECT=1, a value holding \\\\ and \\c is printed as it is"; echo "        got (exit $rc): $out"; echo "        want: $want"; fi
+
+    echo "loader mode, refusals:"
+    lrun "$lt/settings-bs"
+    expect "a value that ends in a backslash by make's rule is refused" "line 1 (path value ends in a backslash); line 2 (path value ends in a backslash); line 3 (path value ends in a backslash)"
+    printf '# GPATH=   # path\n# PLAIN=\n' > "$lt/example-gpath"
+    printf 'PLAIN=a\nGPATH=/SECRET\n' > "$lt/env"
+    lrun "$lt/env" "$lt/example-gpath"
+    expect "GPATH is refused even when listed" "line 2 (name reserved by make)"
+    no_secret "GPATH"
+    run "$lt/env" "$lt/example-gpath"
+    expect "the check refuses GPATH too" "line 2 (name reserved by make)"
+    # Every form the check refuses gives the same line, exit 1 and no value.
+    printf '%s\n' \
+        'PLAIN:=SECRET' 'PLAIN::=SECRET' 'PLAIN+=SECRET' 'PLAIN ?= SECRET' 'PLAIN!=SECRET' \
+        '' 'include SECRET' '-include SECRET' 'override PLAIN=SECRET' 'export PLAIN=SECRET' \
+        'define PLAIN' 'endef' '$(eval PLAIN=SECRET)' 't: PLAIN=SECRET' 't: SECRET' \
+        $'\techo SECRET' ' PLAIN=SECRET' '# comment SECRET\' 'PLAIN' 'PLAIN=ok' > "$lt/r1"
+    printf 'PLAIN=a\nPLAIN=b\000SECRET\n\nPLAIN=d\000\000\n' > "$lt/r2"
+    printf 'PLAIN=SECRET\r\n# comment\r\n' > "$lt/r3"
+    printf 'MAKEFLAGS=SECRET\nSHELL=/bin/sh\nMAKEFILES=x\nVPATH=x\noverride=x\nNOT_LISTED=SECRET\n' > "$lt/r4"
+    printf '%s\n' 'NEW=/a/$(SECRET)' $'NEW=/a/\tSECRET' 'NEW=/a/SECRET\' "NEW=/a/$(printf '\001')SECRET" 'NEW:=SECRET' 'NEW' > "$lt/r5"
+    printf 'NEW=/a\nPLAIN=`SECRET`\n' > "$lt/r6"
+    printf '%s\n' 'PLAIN=a`SECRET`' 'PLAIN=a;SECRET' 'PLAIN=a(SECRET)' "PLAIN=a'SECRET" 'PLAIN=a"SECRET' \
+        'PLAIN=a$SECRET' 'PLAIN=a*' 'PLAIN=a\b' 'PLAIN=a|b' 'PLAIN=a&b' $'PLAIN=a\tb' 'PLAIN=日本' 'PLAIN=a   # c' > "$lt/r7"
+    printf '%s\n' 'ROOT=/a/$(SECRET)' 'ROOT=/a/${SECRET}' $'ROOT=/a/\tSECRET' 'ROOT=/a/SECRET\' "ROOT=/a/$(printf '\001')x" \
+        "ROOT=/a/$(printf '\177')x" $'ROOT=/a/SECRET\t' $'ROOT=/a/SECRET\t# c' > "$lt/r8"
+    printf 'PLAIN=a\nPLAIN=`SECRET`' > "$lt/r9"
+    bad=""
+    for i in r1 r2 r3 r4 r5 r6 r7 r8 r9 no-such-file; do
+        run "$lt/$i"; want="$out"
+        if [ "$rc" != 1 ] || [[ $want != "line "* && $want != "cannot read "* ]]; then bad="$bad $i(the check gave exit $rc: $want)"; continue; fi
+        lrun "$lt/$i" "$tmp/example"
+        if [ "$out" != "$want" ] || [ "$rc" != 1 ] || grep -q SECRET <<<"$out$newline$warn"; then bad="$bad $i(exit $rc: $out / $warn; want: $want)"; fi
+    done
+    : > "$lt/env"; run "$lt/env" "$lt/no-such-example"; want="$out"
+    lrun "$lt/env" "$lt/no-such-example"
+    if [ "$out" != "$want" ] || [ "$rc" != 1 ]; then bad="$bad no-such-example(exit $rc: $out)"; fi
+    if [ -z "$bad" ]; then ok "every form the check refuses gives the check's line, no OK, no value and exit 1"
+    else fail "every form the check refuses gives the check's line, no OK, no value and exit 1"; echo "        got:$bad"; fi
+    out="$(env -u ENV_LOCAL_QUIET bash "$script" --make "$lt/env" 2>&1)"; rc=$?
+    if [ "$rc" = 2 ]; then ok "--make with one file is a usage error"; else fail "--make with one file is a usage error"; echo "        got (exit $rc): $out"; fi
+    out="$(env -u ENV_LOCAL_QUIET bash "$script" --make "$lt/env" "$lt/example" x 2>&1)"; rc=$?
+    if [ "$rc" = 2 ]; then ok "--make with three files is a usage error"; else fail "--make with three files is a usage error"; echo "        got (exit $rc): $out"; fi
+
+    if [ -z "$mkcmd" ]; then
+        echo "  SKIP  loader mode round trip through make: $mkname is not on PATH"
+        return 0
+    fi
+    echo "loader mode, round trip through make $("$mkcmd" --version | sed -n '1s/^GNU Make //p'):"
+    cp "$script" "$lt/env_local.sh"
+    # q quotes a value for the recipe's shell, as shq in Makefile does.
+    local quote_fn="q = '\$(subst ','\\'',\$1)'"
+    # The decoding lines of the design in docs/env-local-loader.md, then a
+    # recipe that prints $(NAME) and $$NAME for each name.
+    {
+        printf '%s\n' \
+            'env_local.out := $(shell bash env_local.sh --make settings example)' \
+            'env_local.pairs := $(wordlist 2,$(words $(env_local.out)),$(env_local.out))' \
+            'env_local.names := $(foreach env_local.p,$(env_local.pairs),$(firstword $(subst =, ,$(env_local.p))))' \
+            'env_local.value = $(subst %25,%,$(subst %20, ,$(patsubst $1=%,%,$(filter $1=%,$(env_local.pairs)))))' \
+            '$(foreach env_local.n,$(env_local.names),$(eval env_local.v.$(env_local.n) := $$(call env_local.value,$(env_local.n))))' \
+            '$(foreach env_local.n,$(env_local.names),$(eval $(env_local.n) := $$(env_local.v.$(env_local.n))))' \
+            'export $(env_local.names)'
+        echo "$quote_fn"
+        echo 'show:'
+        for i in "${!cn[@]}"; do
+            printf '\t@printf %s%%s=[%%s][%%s]\\n%s %s $(call q,$(%s)) "$$%s"\n' "'" "'" "${cn[$i]}" "${cn[$i]}" "${cn[$i]}"
+        done
+        printf '\t@printf %sUNSET=[%%s][%%s]\\n%s $(origin UNSET) "$${UNSET-unset}"\n' "'" "'"
+    } > "$lt/rt.mk"
+    want=""
+    for i in "${!cn[@]}"; do want="$want${cn[$i]}=[${cw[$i]}][${cw[$i]}]$newline"; done
+    want="${want}UNSET=[undefined][unset]"
+    got="$(cd "$lt" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" -s -f rt.mk 2>"$lt/make-err")"; rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then ok "for each case, \$(NAME) and \$\$NAME after decoding are the expected bytes; an unset name stays undefined"
+    else fail "for each case, \$(NAME) and \$\$NAME after decoding are the expected bytes; an unset name stays undefined"; echo "        got (exit $rc): $got"; echo "        want: $want"; cat "$lt/make-err"; fi
+
+    # What make's include gives on the same lines, with the blanks at the end
+    # removed, as the loader removes them.
+    {
+        printf 'include settings settings-bs\n%s\nshow:\n' "$quote_fn"
+        for i in "${cn[@]}" "${bn[@]}"; do
+            printf '\t@printf %s[%%s]\\n%s $(call q,$(%s))\n' "'" "'" "$i"
+        done
+    } > "$lt/inc.mk"
+    got="$(cd "$lt" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" -s -f inc.mk 2>&1)"; rc=$?
+    local -a names=("${cn[@]}" "${bn[@]}") values=("${cw[@]}" "${bw[@]}")
+    bad="" i=0
+    while IFS= read -r h; do
+        h="${h#\[}"; h="${h%\]}"; h="${h%"${h##*[! ]}"}"
+        if [ "$h" != "${values[$i]}" ]; then bad="$bad ${names[$i]}(include: [$h], expected: [${values[$i]}])"; fi
+        i=$((i + 1))
+    done <<<"$got"
+    if [ "$rc" = 0 ] && [ "$i" = "${#names[@]}" ] && [ -z "$bad" ]; then ok "each value, the backslash runs included, is what make's include gives on the same line, less the blanks at the end"
+    else fail "each value, the backslash runs included, is what make's include gives on the same line, less the blanks at the end"; echo "        got (exit $rc, $i lines):$bad"; echo "$got"; fi
 }
 
 # rename_word <file> <old> <new>: replace <old> where it is a whole word.
@@ -585,7 +874,7 @@ renamed_copy() {
     for i in 0 1 2; do olds+=("$(selftest_name "$root/.env.local.example" "${roles[$i]}")"); done
     mkdir -p "$dir/scripts"
     cp "$root/Makefile" "$dir/"
-    for i in env_local.sh worktree_setup.sh lint.sh; do
+    for i in "$self" worktree_setup.sh lint.sh; do
         if [ -f "$root/scripts/$i" ]; then cp "$root/scripts/$i" "$dir/scripts/"; fi
     done
     sed -e 's/;[[:blank:]]*selftest=[A-Za-z-]*//' -e 's/[[:blank:]]*#[[:blank:]]*selftest=[A-Za-z-]*//' \
@@ -611,7 +900,7 @@ renamed_copy() {
 # that use the role variables run on the renamed copies.
 renamed_tests() {
     local root="$1" tmp="$2" n log want
-    if ! command -v make >/dev/null 2>&1; then return 0; fi
+    if [ -z "$mkcmd" ]; then return 0; fi
     echo "make, variables renamed in a copy of Makefile and .env.local.example:"
     # renamed_fails <case> <declare> <names...>: run the role checks on a
     # renamed copy in a subshell, and print how many failed.
@@ -697,25 +986,25 @@ guard_make_tests() {
     # and the .env.local checked is the current directory's.
     mkdir -p "$tmp/m k/scripts" "$tmp/elsewhere"
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/m k/"
-    cp "$mk/scripts/env_local.sh" "$tmp/m k/scripts/"
+    cp "$mk/scripts/$self" "$tmp/m k/scripts/"
     printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory checks the current directory's .env.local" "$out" "$rc"
     # Two spaces in a row, a makefile read first from MAKEFILES, and a wrapper
     # makefile that includes this one.
     mkdir -p "$tmp/s  p/scripts"
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/s  p/"
-    cp "$mk/scripts/env_local.sh" "$tmp/s  p/scripts/"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
+    cp "$mk/scripts/$self" "$tmp/s  p/scripts/"
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with two spaces in a row in the Makefile's directory" "$out" "$rc"
     : > "$tmp/elsewhere/first.mk"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" MAKEFILES=first.mk make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" MAKEFILES=first.mk "$mkcmd" -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory and a makefile in MAKEFILES" "$out" "$rc"
     printf 'include %s/m\\ k/Makefile\n' "$tmp" > "$tmp/elsewhere/wrap.mk"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f wrap.mk env-probe 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f wrap.mk env-probe 2>&1)"; rc=$?
     unlisted "a wrapper makefile that includes a Makefile whose directory has a space" "$out" "$rc"
     printf 'X := $(shell touch marker)\n' > "$tmp/elsewhere/.env.local"
-    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$tmp/m k/Makefile" help 2>&1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'line 1 (' <<<"$out" && [ ! -e "$tmp/elsewhere/marker" ]; then ok "make -f with a space in the Makefile's directory stops on a refused line"
     else fail "make -f with a space in the Makefile's directory stops on a refused line"; echo "        got (exit $rc): $out"; fi
 }
@@ -724,8 +1013,8 @@ guard_make_tests() {
 # three role variables, as for the renamed copies.
 make_tests() {
     local root="$1" tmp="$2" only="${3:-}" mk="$2/mk" dir data repos repo name lint=ruff
-    if ! command -v make >/dev/null 2>&1; then
-        echo "make: SKIP - make is not on PATH"
+    if [ -z "$mkcmd" ]; then
+        echo "make: SKIP - $mkname is not on PATH"
         return 0
     fi
     # The project's names for the external data root, the related-repository
@@ -735,7 +1024,7 @@ make_tests() {
     repo="$(selftest_name "$root/.env.local.example" example-repo)"
     mkdir -p "$mk/scripts"
     cp "$root/Makefile" "$root/.env.local.example" "$mk/"
-    for name in env_local.sh worktree_setup.sh lint.sh; do
+    for name in "$self" worktree_setup.sh lint.sh; do
         if [ -f "$root/scripts/$name" ]; then cp "$root/scripts/$name" "$mk/scripts/"; fi
     done
     # Stands in for post_image_assets.sh: prints each argument in brackets.
@@ -756,7 +1045,7 @@ make_tests() {
     fi
 
     # A clean environment, so the outer make's variables do not leak in.
-    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 make "$@" 2>&1); }
+    mk() { (cd "$mk" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" GIT_CONFIG_NOSYSTEM=1 "$mkcmd" "$@" 2>&1); }
     # unlisted <description> <output> <rc>: make warned about line 2 and went on.
     unlisted() {
         if [ "$3" = 0 ] && grep -q 'warning: .*line 2 (SELFTEST_UNLISTED_ROOT)' <<<"$2" && ! grep -q SECRET <<<"$2" \
@@ -779,7 +1068,7 @@ make_tests() {
         no_marker "$desc"
     }
 
-    echo "make, version $(make --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
+    echo "make, version $("$mkcmd" --version | sed -n '1s/^GNU Make //p'), with $data, $repos and $repo:"
     if [ "$only" != roles ]; then guard_make_tests; fi
 
     printf '%s=$(shell touch marker)\n' "$data" > "$mk/.env.local"
@@ -841,7 +1130,7 @@ make_tests() {
     # count as the verdict.
     printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
     printf 'echo warning >&2\n' > "$tmp/bash_env"
-    out="$(cd "$mk" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 make help 2>&1)"; rc=$?
+    out="$(cd "$mk" && env -i PATH="$PATH" HOME="$tmp" BASH_ENV="$tmp/bash_env" LC_ALL=xx_XX.UTF-8 "$mkcmd" help 2>&1)"; rc=$?
     if [ "$rc" = 0 ]; then ok "a warning on stderr does not stop make help"
     else fail "a warning on stderr does not stop make help"; echo "        got (exit $rc): $out"; fi
 
@@ -853,25 +1142,25 @@ make_tests() {
 
     echo "make, a missing or broken check script:"
     printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
-    mv "$mk/scripts/env_local.sh" "$mk/scripts/env_local.sh.off"
+    mv "$mk/scripts/$self" "$mk/scripts/$self.off"
     out="$(mk help)"; rc=$?
     # GNU make 3.81 discards $(shell) output when the command exits 127, so
     # the error is "printed nothing" there and bash's message is on stderr.
     if [ "$rc" != 0 ] && grep -q '\.env\.local was not checked' <<<"$out"; then ok "a missing script stops make help"
     else fail "a missing script stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'exit 0\n' > "$mk/scripts/env_local.sh"
+    printf 'exit 0\n' > "$mk/scripts/$self"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'missing or broken' <<<"$out"; then ok "a script with no output stops make help"
     else fail "a script with no output stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'echo OK; echo more\n' > "$mk/scripts/env_local.sh"
+    printf 'echo OK; echo more\n' > "$mk/scripts/$self"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ]; then ok "output other than exactly OK stops make help"
     else fail "output other than exactly OK stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'echo "UNLISTED %s/no-such-copy line 1 (X)"\n' "$tmp" > "$mk/scripts/env_local.sh"
+    printf 'echo "UNLISTED %s/no-such-copy line 1 (X)"\n' "$tmp" > "$mk/scripts/$self"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out"; then ok "UNLISTED with a missing copy stops make help"
     else fail "UNLISTED with a missing copy stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'echo "UNLISTED line 1 (X)"\n' > "$mk/scripts/env_local.sh"
+    printf 'echo "UNLISTED line 1 (X)"\n' > "$mk/scripts/$self"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out"; then ok "UNLISTED without a copy stops make help"
     else fail "UNLISTED without a copy stops make help"; echo "        got (exit $rc): $out"; fi
@@ -885,7 +1174,7 @@ make_tests() {
     ln -s "$tmp/victim" "$tmp/mktmp/env_local.lnk123"
     local named
     for named in "$tmp/victim" "$tmp/notmp/env_local.abc123" "$tmp/mktmp/settings.abc123" "$tmp/mktmp/env_local.abc" "$tmp/mktmp/env_local.lnk123"; do
-        printf 'echo "UNLISTED %s line 1 (X)"\n' "$named" > "$mk/scripts/env_local.sh"
+        printf 'echo "UNLISTED %s line 1 (X)"\n' "$named" > "$mk/scripts/$self"
         out="$(mk help)"; rc=$?
         if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out" && [ -e "$named" ]; then ok "UNLISTED naming ${named#"$tmp"/} stops make and keeps the file"
         else fail "UNLISTED naming ${named#"$tmp"/} stops make and keeps the file"; echo "        got (exit $rc): $out"; fi
@@ -901,6 +1190,9 @@ esac
 if [ "${1:-}" = --copy ]; then
     [ $# = 3 ] || { usage >&2; exit 2; }
     check copy "$2" "$3"
+elif [ "${1:-}" = --make ]; then
+    [ $# = 3 ] || { usage >&2; exit 2; }
+    check make "$2" "$3"
 else
     [ $# = 2 ] || { usage >&2; exit 2; }
     check plain "$1" "$2"

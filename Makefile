@@ -250,8 +250,13 @@ lint:
 check-lint:
 	@LINT_SHELLCHECK=$(call shq,$(LINT_SHELLCHECK)) LINT_RUFF=$(call shq,$(LINT_RUFF)) bash scripts/lint.sh --self-test
 
+# The make that runs this Makefile, for the self-test's make checks, so that
+# gmake check-env-local tests gmake. A := copy, because a recipe line that
+# names $(MAKE) runs even under make -n.
+MAKE_SELF := $(MAKE)
+unexport MAKE_SELF
 check-env-local:
-	@bash scripts/env_local.sh --self-test
+	@ENV_LOCAL_MAKE=$(call shq,$(MAKE_SELF)) bash scripts/env_local.sh --self-test
 
 format:
 	@echo "Replace with project-specific format command"
