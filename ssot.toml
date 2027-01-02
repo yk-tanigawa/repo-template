@@ -38,4 +38,16 @@ external_paths = ["_repos/"]
 [report]
 # Checks that make the run fail. fuzzy and external_link are reported for
 # review only.
-fail_on = ["verbatim", "restated", "rule", "decision", "size", "link", "memory", "hierarchy"]
+fail_on = ["verbatim", "restated", "rule", "decision", "size", "link", "memory", "hierarchy", "stale_allow"]
+
+# A restated or rule finding that is a false positive can be allowed for
+# one pair, with a reason. An entry that no longer matches a finding is
+# reported as stale_allow. See "The Single-Source-of-Truth Check" in
+# docs/agent-instructions.md. For example:
+#
+# [[allow]]
+# check = "restated"
+# file = ".claude/skills/release/SKILL.md"
+# section = "docs/releases.md#Tagging"
+# text = "Tag the release from main after the checks pass."
+# reason = "The skill names the tag step as a checklist item; the rule stays in the doc."

@@ -26,7 +26,8 @@ Checks (the name in brackets is the one used in the report and in fail_on):
               pointer of its own, whose informative words are mostly covered
               by one canonical sentence: the rule is restated (or has
               drifted) instead of pointed to; that canonical sentence needs
-              the same minimum as for [restated]
+              the same minimum as for [restated], while the pointer sentence
+              needs only rule_min_words stems, with repeats counted
   [decision]  a bullet or paragraph of a pointer file, with no pointer of
               its own, that says who decides, asks or approves (the words in
               decision_pattern): such rules drift most and belong in one
@@ -36,7 +37,9 @@ Checks (the name in brackets is the one used in the report and in fail_on):
   [link]      a pointer to a section that does not exist: a Markdown link
               with a #anchor, or the quoted-heading forms
               docs/x.md "Heading" and "Heading" in docs/x.md; in
-              docs/a.md "A" and "B" in docs/b.md, "B" may be in either file
+              docs/a.md "A" and "B" in docs/b.md, "B" may be in either file,
+              and a miss is external_link only when both files are external
+              (a file inside the repository counts even if it does not exist)
   [external_link] a [link] finding whose target lies under one of the
               paths in links.external_paths, such as clones of related
               repositories under _repos/: the target is whatever is checked
@@ -51,7 +54,14 @@ Checks (the name in brackets is the one used in the report and in fail_on):
               value is reported
   [hierarchy] a link that bypasses a subdirectory's README.md index and
               points straight into that subdirectory
+  [stale_allow] an [[allow]] entry that matched no finding in the run
 
+An [[allow]] entry in the config drops one restated or rule pair (an entry
+for either check matches the pair under both): it names the pointer file,
+the whole pointer sentence, and the canonical section (path#Heading, read as
+the link check reads headings), with a required reason. The rest of the
+block is still checked. The hint of a [decision] finding names only a
+canonical sentence that meets the minimum.
 Files whose first line matches the generated marker are skipped.
 
   --root DIR    repository to check (default: the parent of scripts/)
@@ -67,6 +77,7 @@ Exit status: 0 when no finding is in a check listed in fail_on (or with
 """
 
 import argparse
+import io
 import math
 import os
 import re
@@ -77,8 +88,12 @@ from collections import defaultdict
 from fnmatch import fnmatch
 
 MEMORY_ENV = "SSOT_MEMORY_DIR"
-ALL_CHECKS = ["verbatim", "fuzzy", "restated", "rule", "decision", "size", "link", "external_link", "memory", "hierarchy"]
+ALL_CHECKS = ["verbatim", "fuzzy", "restated", "rule", "decision", "size", "link", "external_link", "memory", "hierarchy",
+              "stale_allow"]
 ADVISORY_CHECKS = ["fuzzy", "external_link"]
+# Checks whose findings name a pair that an [[allow]] entry can allow. They
+# are two scores of one pair, so an entry for either matches both.
+ALLOW_CHECKS = ["restated", "rule"]
 
 DEFAULT_CONFIG = {
     "canonical": {"paths": ["docs"]},
@@ -114,6 +129,7 @@ DEFAULT_CONFIG = {
         "max_words": 80,
     },
     "report": {"fail_on": [c for c in ALL_CHECKS if c not in ADVISORY_CHECKS]},
+    "allow": [],
 }
 
 
@@ -305,6 +321,11 @@ def load_config(path):
         for section, values in loaded.items():
             if section not in DEFAULT_CONFIG:
                 raise ConfigError("unknown section [%s] in %s" % (section, path))
+            if section == "allow":
+                if not isinstance(values, list):
+                    raise ConfigError("allow must be an array of tables, written [[allow]], in %s" % path)
+                config["allow"] = values
+                continue
             for key, value in values.items():
                 if key not in DEFAULT_CONFIG[section]:
                     raise ConfigError("unknown key %s.%s in %s" % (section, key, path))
@@ -323,6 +344,18 @@ def load_config(path):
         for check in lim.get("skip_checks", []):
             if check not in ALL_CHECKS:
                 raise ConfigError("unknown check in skip_checks: %s" % check)
+    for n, entry in enumerate(config["allow"], 1):
+        if not isinstance(entry, dict):
+            raise ConfigError("allow entries must be tables")
+        for key, value in entry.items():
+            if key not in ALLOW_KEYS:
+                raise ConfigError("unknown key %s in [[allow]] %d" % (key, n))
+            check_type("allow.%s" % key, value, "")
+        for key in ALLOW_KEYS:
+            if not entry.get(key, "").strip():
+                raise ConfigError("[[allow]] %d needs a non-empty %s" % (n, key))
+        if entry["check"] not in ALLOW_CHECKS:
+            raise ConfigError("[[allow]] %d: check must be one of %s, not %s" % (n, ", ".join(ALLOW_CHECKS), entry["check"]))
     for key in ("scan.generated_marker", "pointers.decision_pattern"):
         section, name = key.split(".")
         try:
@@ -333,6 +366,7 @@ def load_config(path):
 
 
 LIMIT_KEYS = {"path": "", "max_words": 0, "max_rules": 0, "skip_checks": []}
+ALLOW_KEYS = ("check", "file", "section", "text", "reason")
 
 
 def check_type(name, value, default):
@@ -499,8 +533,9 @@ class Doc:
         self.headings = []  # normalized heading texts
         self.labels = set()  # normalized bold lead-ins, such as "**Label.** text"
         self.anchors = set()
+        self.sections = []  # (line index, normalized heading, anchor) of each heading
         seen = defaultdict(int)
-        for line in self.lines:
+        for idx, line in enumerate(self.lines):
             lead = re.match(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?\*\*([^*]{2,80}?)\*\*", line)
             if lead:
                 self.labels.add(norm_heading(lead.group(1)))
@@ -510,8 +545,26 @@ class Doc:
                 slug = slugify(m.group(1))
                 n = seen[slug]
                 seen[slug] += 1
-                self.anchors.add(slug if n == 0 else "%s-%d" % (slug, n))
+                anchor = slug if n == 0 else "%s-%d" % (slug, n)
+                self.anchors.add(anchor)
+                self.sections.append((idx, norm_heading(m.group(1)), anchor))
         self.blocks = self._blocks()
+
+    def in_section(self, heading, line):
+        """Whether line lies in the section that heading names: by its
+        anchor (with the -1, -2 suffix of a repeated heading), its text, or
+        its text before a trailing parenthetical, as has_section() reads
+        it. An empty heading names the text above the first heading."""
+        current = None
+        for idx, norm, anchor in self.sections:
+            if idx + self.line_offset > line:
+                break
+            current = (norm, anchor)
+        if not heading or current is None:
+            return not heading and current is None
+        norm, anchor = current
+        q = norm_heading(heading)
+        return heading.lower() == anchor or q == norm or re.sub(r"\s*\([^)]*\)$", "", norm) == q
 
     def has_section(self, quoted):
         """Whether quoted names a heading (its text, or its text before a
@@ -622,6 +675,8 @@ class Checker:
         self.marker = re.compile(config["scan"]["generated_marker"])
         self.decision_re = re.compile(config["pointers"]["decision_pattern"], re.I)
         self.doc_cache = {}
+        self.allow_used = set()  # indexes of [[allow]] entries that matched a finding
+        self.allowed = 0  # findings dropped by [[allow]] entries
 
     # -- files -------------------------------------------------------------
     def excluded(self, rel):
@@ -657,8 +712,38 @@ class Checker:
             self.doc_cache[rel] = Doc(full, rel, read_text(full)) if os.path.isfile(full) else None
         return self.doc_cache[rel]
 
-    def add(self, check, where, message):
+    def add(self, check, where, message, pairs=()):
+        """Record a finding unless an [[allow]] entry matches it; return
+        whether it was recorded. pairs lists the (file, canonical file,
+        canonical line, sentence) of the pair a restated or rule finding
+        names. An entry for restated or rule matches the pair under either
+        check, so a score that moves between them changes nothing."""
+        matched = [n for n, entry in enumerate(self.config["allow"])
+                   if check in ALLOW_CHECKS and any(self.allow_matches(entry, *p) for p in pairs)]
+        if matched:
+            self.allow_used.update(matched)
+            self.allowed += 1
+            return False
         self.findings.append((check, where, message))
+        return True
+
+    def allow_matches(self, entry, file, canon_rel, canon_line, sentence):
+        """Whether an [[allow]] entry names this pair: the file, the whole
+        sentence with whitespace normalized, and the canonical section as
+        path#Heading (see Doc.in_section; the path alone for text above the
+        first heading)."""
+        path, _, heading = entry["section"].partition("#")
+        return (os.path.normpath(entry["file"]) == os.path.normpath(file)
+                and os.path.normpath(path) == os.path.normpath(canon_rel)
+                and " ".join(sentence.split()) == " ".join(entry["text"].split())
+                and self.doc(canon_rel).in_section(heading, canon_line))
+
+    def report_stale_allow(self):
+        for n, entry in enumerate(self.config["allow"]):
+            if n not in self.allow_used and not self.skipped("stale_allow", entry["file"]):
+                self.findings.append(("stale_allow", "[[allow]] %d" % (n + 1),
+                                      '%s in %s, section %s, text "%s" matched no finding; remove the entry or update it'
+                                      % (entry["check"], entry["file"], entry["section"], entry["text"])))
 
     # -- run ---------------------------------------------------------------
     def run(self):
@@ -678,6 +763,7 @@ class Checker:
         self.check_hierarchy()
         if self.memory_dir:
             self.check_memory()
+        self.report_stale_allow()
         return self.findings
 
     # -- canonical sentence index -----------------------------------------
@@ -737,9 +823,11 @@ class Checker:
         rel, line, sent, _ = self.sentences[i]
         return "%s:%d (%s): %s" % (rel, line, self.section_of(rel, line), preview(sent, 110))
 
-    def restatement(self, text, skip=()):
-        """Match text against the canonical sentences; return (check, detail) or
-        None. A check in skip is not reported, so the other one can be.
+    def restatement(self, text, skip=(), exclude=()):
+        """Match text against the canonical sentences; return (check, detail,
+        sentence of text, index of the canonical sentence) or None. A check in
+        skip is not reported, so the other one can be; a (sentence, index)
+        pair in exclude is not considered.
 
         The canonical sentence must be long_enough() for both checks, and so
         must text for restated: a bullet that is only a file name or a command
@@ -753,7 +841,7 @@ class Checker:
             unit = set(unit)
             restatable = self.long_enough(s, unit)
             for cov, cos, shared, i in self.candidates(unit):
-                if not self.sent_long[i]:
+                if not self.sent_long[i] or (s, i) in exclude:
                     continue
                 if restatable and (best_cos is None or cos > best_cos[0]):
                     best_cos = (cos, i, s)
@@ -764,28 +852,35 @@ class Checker:
                     best_rule = (cov, cos, i, s)
         if "restated" not in skip and best_cos and best_cos[0] >= self.th["sentence_similarity"]:
             return "restated", "%s\n      is %d%% similar to %s" % (
-                preview(best_cos[2]), best_cos[0] * 100, self.where_sentence(best_cos[1]))
+                preview(best_cos[2]), best_cos[0] * 100, self.where_sentence(best_cos[1])), best_cos[2], best_cos[1]
         if "rule" not in skip and best_rule:
             return "rule", "%s\n      restates (coverage %d%%, cosine %d%%) %s" % (
-                preview(best_rule[3]), best_rule[0] * 100, best_rule[1] * 100, self.where_sentence(best_rule[2]))
+                preview(best_rule[3]), best_rule[0] * 100, best_rule[1] * 100,
+                self.where_sentence(best_rule[2])), best_rule[3], best_rule[2]
         return None
 
     def nearest(self, text):
-        """The canonical sentence closest to text by cosine, as a hint, or None."""
+        """The canonical sentence closest to text by cosine, as a hint, or None.
+        Like restatement(), it considers only canonical sentences that are
+        long_enough(), so the hint never names one that no check would match."""
         best = None
         for s in split_sentences(text) or [text]:
             for _cov, cos, _sh, i in self.candidates(set(stems(s))):
-                if best is None or cos > best[0]:
+                if self.sent_long[i] and (best is None or cos > best[0]):
                     best = (cos, i)
         return best
 
-    def section_of(self, rel, line):
-        d = self.doc(rel)
+    def heading_of(self, rel, line):
+        """The text of the last heading at or above line in rel, or ""."""
         title = ""
-        for idx, text in enumerate(d.lines[:line]):
+        for text in self.doc(rel).lines[:line]:
             m = re.match(r"\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", text)
             if m:
                 title = m.group(1)
+        return title
+
+    def section_of(self, rel, line):
+        title = self.heading_of(rel, line)
         return '"%s"' % title if title else "top"
 
     # -- [verbatim] and [fuzzy] -------------------------------------------
@@ -894,10 +989,20 @@ class Checker:
             block_points = len(sentences) < len(split_sentences(text))
             unpointed_rules += sum(1 for s in sentences if is_rule_like(s))
             hit = None if block_points else self.restatement(text, skip)
-            if hit:
-                self.add(hit[0], "%s:%d" % (rel, line), hit[1])
+            allowed, reported = set(), None
+            while hit:
+                canon_rel, canon_line = self.sentences[hit[3]][:2]
+                if self.add(hit[0], "%s:%d" % (rel, line), hit[1], pairs=[(rel, canon_rel, canon_line, hit[2])]):
+                    reported = hit[2]
+                    break
+                # An allowed pair does not hide the rest of the block: look for
+                # the next match without it, and run the decision check below.
+                allowed.add((hit[2], hit[3]))
+                hit = self.restatement(text, skip, allowed)
+            if reported is not None and not allowed:
                 continue
-            decisions = [s for s in sentences if self.decision_re.search(s)]
+            done = {s for s, _i in allowed} | {reported}
+            decisions = [s for s in sentences if self.decision_re.search(s) and s not in done]
             if decisions and "decision" not in skip:
                 near = self.nearest(" ".join(decisions))
                 hint = ("\n      nearest canonical sentence (cosine %d%%) %s" % (near[0] * 100, self.where_sentence(near[1]))
@@ -979,17 +1084,24 @@ class Checker:
             # An inline code span holding a quoted heading is an example of
             # the pointer syntax, such as `docs/x.md "Section"`.
             for paths, heading in section_pointers(re.sub(r"`[^`]*`", strip_quoted_code, line)):
-                targets = []
+                targets, internal = [], []
                 for path in paths:
                     target_rel = self.resolve(path, base_dir)
                     if target_rel is not None:
                         targets.append(target_rel)
                     elif self.in_canonical_dir(path):
                         self.add_link(rel, where, path, "file not found: %s" % path)
-                # A heading that may be in either file needs to be in one.
+                    if not self.is_external(target_rel or path):
+                        internal.append(target_rel or path)
+                # A heading that may be in either file needs to be in one. The
+                # miss is external_link only when every candidate file is
+                # external: a file inside the repository (found or not, in the
+                # canonical paths or not) is current, and a broken pointer
+                # that may be meant for it stays strict.
                 found_in = [t for t in targets if self.doc(t).has_section(heading)]
                 if targets and not found_in:
-                    self.add_link(rel, where, targets[0], 'no heading or bold lead-in "%s" in %s' % (heading, " or ".join(targets)))
+                    self.add_link(rel, where, (internal or targets)[0],
+                                  'no heading or bold lead-in "%s" in %s' % (heading, " or ".join(targets)))
                 elif any(self.in_canonical_dir(t) for t in found_in):
                     ok += 1
         return ok
@@ -1069,7 +1181,7 @@ def preview(text, n=140):
     return '"%s"' % (text if len(text) <= n else text[: n - 3] + "...")
 
 
-def report(findings, config, warn_only, show_all=False, out=sys.stdout):
+def report(findings, config, warn_only, show_all=False, out=sys.stdout, allowed=0):
     counts = defaultdict(int)
     fail_on = config["report"]["fail_on"]
     for check, where, message in findings:
@@ -1078,6 +1190,8 @@ def report(findings, config, warn_only, show_all=False, out=sys.stdout):
             print("[%s] %s: %s" % (check, where, message), file=out)
     summary = ", ".join("%s %d" % (c, counts[c]) for c in ALL_CHECKS)
     print("ssot_check: %s" % summary, file=out)
+    if allowed:
+        print("ssot_check: %d finding%s dropped by [[allow]] entries" % (allowed, "" if allowed == 1 else "s"), file=out)
     advisory = [c for c in ALL_CHECKS if counts[c] and c not in fail_on]
     if advisory and not show_all:
         print("ssot_check: %s reported for review only (not in fail_on); --all lists them"
@@ -1466,6 +1580,177 @@ def run_edge_tests(tmp, expect):
     expect(not short_restated("short/SKILL.md:5"),
            "negative control: a pointer bullet that is only a path is not restated by a sentence that names it")
 
+    # The minimum counts distinct stems: "Keep the private repository
+    # private." has four stems with a repeat, so three distinct ones. A
+    # copy is not matched: for restated both sides are below the minimum,
+    # and for rule the canonical side is (the pointer side of rule counts
+    # stems with repeats, four here, as before). A longer pointer sentence
+    # that covers it is not matched either: only the canonical side is short.
+    repeat = os.path.join(tmp, "repeat")
+    write_tree(repeat, {
+        "docs/repos.md": "# Repos\n\n- Keep the private repository private.\n",
+        ".claude/skills/repeat/SKILL.md": "# Repeat\n\n- Keep the private repository private.\n"
+                                          "- Keep the private repository private always.\n",
+    })
+    repeat_findings = Checker(repeat, load_config(None), None).run()
+    expect(not any(c in ("restated", "rule") and "repeat/SKILL.md:3" in w for c, w, _m in repeat_findings),
+           "negative control: a copy of a canonical sentence with fewer than rule_min_words distinct stems is not matched")
+    expect(not any(c in ("restated", "rule") and "repeat/SKILL.md:4" in w for c, w, _m in repeat_findings),
+           "negative control: nor is a longer pointer sentence that covers it")
+
+    # The decision hint names only a canonical sentence that meets the
+    # minimum: "Ask the maintainer first." has three stems.
+    hint = os.path.join(tmp, "hint")
+    write_tree(hint, {
+        "docs/ask.md": "# Ask\n\n## Merging\n\nAsk the maintainer first.\n\n## Releases\n\n"
+                       "The maintainer tags each release from the main branch after the checks pass.\n",
+        ".claude/skills/hint/SKILL.md": "# Hint\n\n1. Ask the maintainer before merging.\n2. The maintainer approves releases.\n",
+    })
+    hint_findings = [(w, m) for c, w, m in Checker(hint, load_config(None), None).run() if c == "decision"]
+    expect(any("hint/SKILL.md:3" in w for w, _m in hint_findings)
+           and not any("hint/SKILL.md:3" in w and "Ask the maintainer first" in m for w, m in hint_findings),
+           "the decision hint does not name a canonical sentence below the minimum")
+    expect(any("hint/SKILL.md:4" in w and "nearest canonical sentence" in m and "tags each release" in m
+               for w, m in hint_findings), "the decision hint still names a canonical sentence that meets the minimum")
+
+    # A missing heading with two candidate files is link when either file is
+    # inside the repository, and external_link only when both are external.
+    either = os.path.join(tmp, "either")
+    write_tree(either, {
+        "docs/a.md": "# A\n\n## Alpha\n\nText.\n",
+        "_repos/x/docs/b.md": "# B\n\n## Beta\n\nText.\n",
+        "_repos/x/docs/c.md": "# C\n\n## Delta\n\nText.\n",
+        "notes/real.md": "# Real\n",
+        ".claude/skills/either/SKILL.md": "# Either\n\n"
+        "1. See _repos/x/docs/b.md \"Beta\" and \"Gamma\" in docs/a.md.\n"
+        "2. See docs/a.md \"Alpha\" and \"Gamma\" in _repos/x/docs/b.md.\n"
+        "3. See _repos/x/docs/b.md \"Beta\" and \"Gamma\" in _repos/x/docs/c.md.\n"
+        "4. See _repos/x/docs/b.md \"Beta\" and \"Gamma\" in notes/plan.md.\n"
+        "5. See _repos/x/docs/b.md \"Beta\" and \"Gamma\" in notes/real.md.\n",
+    })
+    either_config = load_config(None)
+    either_config["links"] = {"external_paths": ["_repos/"]}
+    either_findings = Checker(either, either_config, None).run()
+
+    def either_is(line, check):
+        return [c for c, w, _m in either_findings if "either/SKILL.md:%d" % line in w] == [check]
+
+    expect(either_is(3, "link"), "a missing heading whose forward file is external but whose other file is not is link")
+    expect(either_is(4, "link"), "a missing heading whose forward file is in the repository is link")
+    expect(either_is(5, "external_link"), "negative control: a missing heading whose two files are both external is external_link")
+    expect(either_is(6, "link"), "a missing heading whose other file is inside the repository but does not resolve is link")
+    expect(either_is(7, "link"), "a missing heading whose other file is inside the repository but outside the canonical paths is link")
+
+    # [[allow]]: one pair, with a reason; an entry that matches nothing is stale_allow.
+    copied = "Record the commit and the job IDs for each submission in the job table of the run."
+
+    def allow_toml(check="restated", file=".claude/skills/copy/SKILL.md", section="docs/jobs.md#Job Submission",
+                   text=copied.replace("the commit and ", "the commit  and\t"), reason="A fixture pair."):
+        fields = [("check", check), ("file", file), ("section", section), ("text", text), ("reason", reason)]
+        return "[[allow]]\n" + "".join('%s = "%s"\n' % (k, v.replace("\t", "\\t")) for k, v in fields if v is not None)
+
+    def skip_toml(*checks):
+        return ('[[pointers.limit]]\npath = ".claude/skills/copy/SKILL.md"\nskip_checks = [%s]\n'
+                % ", ".join('"%s"' % c for c in checks))
+
+    subset_allow = parse_toml_subset(allow_toml(text="Record the commit"))
+    expect(subset_allow == {"allow": [{"check": "restated", "file": ".claude/skills/copy/SKILL.md",
+                                       "section": "docs/jobs.md#Job Submission",
+                                       "text": "Record the commit", "reason": "A fixture pair."}]},
+           "subset reader parses an [[allow]] entry")
+    expect(config_error(allow_toml(reason=None)), "an [[allow]] entry without a reason is a config error")
+    expect(config_error(allow_toml(reason=" ")), "an [[allow]] entry with an empty reason is a config error")
+    expect(config_error(allow_toml(text="")), "an [[allow]] entry with an empty text is a config error")
+    expect(config_error(allow_toml(check="link")), "an [[allow]] entry for a check without pairs is a config error")
+    expect(config_error(allow_toml(check="fuzzy")), "an [[allow]] entry for fuzzy, which never fails the run, is a config error")
+    expect(config_error(allow_toml() + "line = 3\n"), "an unknown key in [[allow]] is a config error")
+    expect(config_error("[allow]\ncheck = \"restated\"\n"), "[allow] as a single table is a config error")
+
+    allow_repo = os.path.join(tmp, "allow")
+    write_tree(allow_repo, {
+        "docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+        ".claude/skills/copy/SKILL.md": "# Copy\n\n1. %s\n" % copied,
+    })
+    allow_mem = os.path.join(tmp, "allow-memory")
+    write_tree(allow_mem, {"copy.md": "---\ntype: feedback\n---\n\n%s\n" % copied})
+
+    def allow_run(*entries, repo=None, memory=None):
+        write_tree(tmp, {"allow.toml": "".join(entries)})
+        cfg = load_config(os.path.join(tmp, "allow.toml"))
+        # The pair is also a fuzzy finding, which these cases leave aside.
+        return cfg, [(c, w, m) for c, w, m in Checker(repo or allow_repo, cfg, memory).run() if c != "fuzzy"]
+
+    def checks(found):
+        return sorted(c for c, _w, _m in found)
+
+    _cfg, base = allow_run()
+    expect(checks(base) == ["restated"], "without an [[allow]] entry the copied sentence is restated")
+    _cfg, allowed = allow_run(allow_toml())
+    expect(allowed == [], "an [[allow]] entry that names the whole sentence drops the finding (whitespace normalized)")
+    _cfg, allowed = allow_run(allow_toml(text="Record the commit and the job IDs"))
+    expect(checks(allowed) == ["restated", "stale_allow"], "an [[allow]] entry that names only the start of the sentence does not match")
+    _cfg, allowed = allow_run(allow_toml(section="docs/jobs.md#job-submission"))
+    expect(allowed == [], "an [[allow]] section may name the heading by its anchor")
+    cfg, stale = allow_run(allow_toml(), allow_toml(text="Nothing in the file reads like this."))
+    devnull = open(os.devnull, "w")
+    expect(checks(stale) == ["stale_allow"] and "[[allow]] 2" in stale[0][1],
+           "an [[allow]] entry that matches no finding is reported as stale_allow")
+    expect(report(stale, cfg, False, out=devnull) == 1, "stale_allow fails under the default fail_on")
+    devnull.close()
+    _cfg, stale = allow_run(allow_toml(text="Nothing in the file reads like this."), skip_toml("stale_allow"))
+    expect(stale and checks(stale) == ["restated"], "skip_checks turns stale_allow off for the entry's file")
+    summary = io.StringIO()
+    report([], cfg, False, out=summary, allowed=1)
+    expect("1 finding dropped by [[allow]] entries" in summary.getvalue(), "the report counts the findings [[allow]] entries dropped")
+    # restated and rule are two scores of one pair: an entry for either matches both.
+    _cfg, flip = allow_run(allow_toml(check="rule"))
+    expect(flip == [], "an [[allow]] entry for rule drops the pair when it scores as restated, and is not stale")
+    _cfg, flip = allow_run(skip_toml("restated"))
+    expect(checks(flip) == ["rule"], "with restated skipped for the file, the copied sentence is a rule finding")
+    _cfg, flip = allow_run(allow_toml(check="restated"), skip_toml("restated"))
+    expect(flip == [], "an [[allow]] entry for restated drops the pair when it scores as rule, and is not stale")
+    _cfg, other = allow_run(allow_toml(), memory=allow_mem)
+    expect(any(c == "memory" and "copy.md" in w and "docs/jobs.md" in m for c, w, m in other),
+           "an [[allow]] entry does not drop a memory note that restates the same canonical sentence")
+    _cfg, other = allow_run(allow_toml(section="docs/jobs.md#Watching Jobs (Optional)"))
+    expect(checks(other) == ["restated", "stale_allow"], "an [[allow]] entry for another section does not drop the finding")
+
+    # Sections resolve as the link check resolves them: GitHub anchors with
+    # the suffix of a repeated heading, and a heading without its trailing
+    # parenthetical.
+    sections = os.path.join(tmp, "sections")
+    write_tree(sections, {
+        "docs/notes.md": "# Notes\n\n## Notes\n\nKeep the build log for every release in the shared folder.\n\n"
+                         "## Archive (Old)\n\nMove the finished plans to the archive folder every month.\n\n"
+                         "## Notes\n\nKeep the draft agenda for every meeting in the team folder.\n",
+        ".claude/skills/copy/SKILL.md": "# Copy\n\n- Keep the draft agenda for each meeting in the team folder.\n"
+                                        "- Move the finished plans to the archive folder each month.\n",
+    })
+    agenda = dict(section="docs/notes.md#notes-2", text="Keep the draft agenda for each meeting in the team folder.")
+    plans = dict(section="docs/notes.md#Archive", text="Move the finished plans to the archive folder each month.")
+    _cfg, found = allow_run(repo=sections)
+    expect(checks(found) == ["restated", "restated"], "the two copied sentences are restated")
+    _cfg, found = allow_run(allow_toml(**agenda), allow_toml(**plans), repo=sections)
+    expect(found == [], "an [[allow]] section resolves a repeated heading's anchor (#notes-2) and a heading without its parenthetical")
+    _cfg, found = allow_run(allow_toml(**dict(agenda, section="docs/notes.md#notes-1")), allow_toml(**plans), repo=sections)
+    expect(checks(found) == ["restated", "stale_allow"], "an [[allow]] section with the anchor of the other repeated heading does not match")
+
+    # An allowed pair does not hide the rest of its bullet: the next copied
+    # sentence and a decision sentence are still reported.
+    three = os.path.join(tmp, "three")
+    write_tree(three, {
+        "docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+        ".claude/skills/copy/SKILL.md": "# Copy\n\n1. %s Register each submitted job with the shared watcher and let "
+                                        "the watcher report state changes to the job's owner. The maintainer approves each release.\n"
+                                        % copied,
+    })
+    _cfg, found = allow_run(allow_toml(), repo=three)
+    expect(any(c == "restated" and "copy/SKILL.md:3" in w and m.startswith('"Register each') for c, w, m in found),
+           "after an allowed pair, the next copied sentence of the bullet is reported")
+    expect(any(c == "decision" and "copy/SKILL.md:3" in w and "approves" in m for c, w, m in found),
+           "after an allowed pair, the decision sentence of the bullet is reported")
+    expect("stale_allow" not in checks(found), "the [[allow]] entry for the first sentence is used")
+
     # Fuzzy with only two scanned files.
     small = os.path.join(tmp, "small")
     write_tree(small, {
@@ -1659,8 +1944,9 @@ def main(argv=None):
     print("ssot_check: root %s, config %s%s" % (
         args.root, config_path if os.path.exists(config_path) else "(built-in defaults)",
         ", memory %s" % memory_dir if memory_dir else ""))
-    findings = Checker(args.root, config, memory_dir).run()
-    return report(findings, config, args.warn_only, args.all)
+    checker = Checker(args.root, config, memory_dir)
+    findings = checker.run()
+    return report(findings, config, args.warn_only, args.all, allowed=checker.allowed)
 
 
 if __name__ == "__main__":
