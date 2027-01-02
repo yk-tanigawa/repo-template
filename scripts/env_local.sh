@@ -20,23 +20,29 @@
 # - NAME=value, with NAME at the start of the line, optional blanks before the
 #   `=`, and only a plain `=` (not :=, ::=, +=, ?= or !=).
 # NAME must not be a name make reserves (MAKE*, MFLAGS, GNUMAKEFLAGS, SHELL,
-# VPATH, GPATH, CURDIR, SUFFIXES) or a make directive word. A listed NAME is one that
-# appears in <example> on a line that starts with NAME= or # NAME=.
+# VPATH, GPATH, CURDIR, SUFFIXES), a make directive word, or a variable GNU
+# make defines by default, such as CC, AR, LINT or RM (reserved_list below).
+# A listed NAME is one that appears in <example> on a line that starts with
+# NAME= or # NAME=.
 #
 # Values: a value starts after the = and its leading blanks, and ends at the
 # first # that is not escaped, with the blanks at its end removed. In a run of
 # backslashes directly before a #, half of them are kept (rounded down), and
 # the # is part of the value when the run is odd and starts a comment when it
-# is even, as with make's include. Other backslashes and quotes stay. A path
-# variable, one whose line in <example> has a trailing comment starting with
-# `# path`, may hold any byte except `$` and ASCII control characters (tab
-# included), and its value must not end in a backslash, as from a\\#b or
-# `/a\  # c`. Any other variable may hold only letters, digits, spaces and the
-# characters _./:@%+,=~#-
+# is even, as with make's include. Other backslashes and quotes stay. The
+# comment is dropped, and the rules below apply to the value alone, except
+# that a control character (tab included) anywhere after the = is refused. A
+# path variable, one whose line in <example> has a trailing comment starting
+# with `# path`, may hold any byte except `$` and ASCII control characters,
+# and its value must not end in a backslash, as from a\\#b or `/a\  # c`. Any
+# other variable may hold only letters, digits, spaces and the characters
+# _./:@%+,=~#-
 #
 # Unlisted names: a NAME=value line whose NAME <example> does not list, such
 # as one that a newer branch's example lists, is not refused when its value
 # follows the path-variable rules. It is left out and reported.
+#
+# The check alone accepts and refuses exactly the lines loader mode does.
 #
 # A NUL byte or a carriage return anywhere in the file is refused.
 #
@@ -74,29 +80,51 @@ hash_run_re='^(([^#]*[^#\\])?)(\\*)#(.*)$'
 newline=$'\n'
 tab=$'\t'
 
+# Names refused even when listed: names make reserves, make directive words,
+# and the variables GNU make defines by default (the "default" entries of
+# make -p -f /dev/null under 3.81 and 4.4.1; MAKE* covers MAKEFILES, MAKEINFO,
+# MAKE_VERSION and the like). A default such as CC is refused whatever its
+# origin, so the verdict does not depend on the caller's environment or on
+# make -R. The loader block in Makefile holds the same list in
+# env_local.reserved, with % for *; the self-test checks that they match.
+reserved_list='MAKE* MFLAGS GNUMAKEFLAGS SHELL VPATH GPATH CURDIR SUFFIXES
+include sinclude override export unexport define endef undefine ifdef ifndef
+ifeq ifneq else endif vpath private load
+AR ARFLAGS AS CC CO COFLAGS CPP CTANGLE CWEAVE CXX F77 F77FLAGS FC GET GNUMAKE
+LD LEX LINT M2C OBJC OUTPUT_OPTION PC RM TANGLE TEX TEXI2DVI WEAVE YACC'
+# Split into words with globbing off, so MAKE* stays a pattern.
+set -f
+# shellcheck disable=SC2206
+reserved_words=($reserved_list)
+set +f
+
 reserved_name() {
-    case "$1" in
-        MAKE*|MFLAGS|GNUMAKEFLAGS|SHELL|VPATH|GPATH|CURDIR|SUFFIXES) return 0 ;;
-        include|sinclude|override|export|unexport|define|endef|undefine) return 0 ;;
-        ifdef|ifndef|ifeq|ifneq|else|endif|vpath|private|load) return 0 ;;
-    esac
+    local w
+    for w in "${reserved_words[@]}"; do
+        # shellcheck disable=SC2053
+        [[ $1 == $w ]] && return 0
+    done
     return 1
 }
 
-# path_value_reason <value>: set why to the reason a path-variable value is
-# refused, or to nothing. It sets a variable rather than printing, so the check
-# does not start a subshell for each line.
-path_value_reason() {
+# value_reason <raw value>: set lv to the value loader mode gives for the
+# text after the =, and why to the reason a path-variable value is refused, or
+# to nothing. A control character counts anywhere in the raw text, comment
+# included; a $ and a trailing backslash count in the value alone. It sets
+# variables rather than printing, so the check does not start a subshell for
+# each line.
+value_reason() {
+    loader_value "$1"
     why=""
-    if [[ $1 == *'$'* ]]; then why="a dollar sign"
-    elif [[ $1 =~ $control_re ]]; then why="a control character"
-    elif [[ $1 == *\\ ]]; then why="a trailing backslash"
+    if [[ $1 =~ $control_re ]]; then why="a control character"
+    elif [[ $lv == *'$'* ]]; then why="a dollar sign"
+    elif [[ $lv == *\\ ]]; then why="a trailing backslash"
     fi
 }
 
 # loader_value <raw value>: set lv to the value loader mode gives for the text
 # after the =, as the header describes. It sets a variable rather than
-# printing, as path_value_reason does.
+# printing, as value_reason does.
 loader_value() {
     local rest="$1" run
     lv=""
@@ -170,43 +198,37 @@ check() {
         elif [[ $line =~ $assign_re ]]; then
             name="${BASH_REMATCH[1]}"
             value="${BASH_REMATCH[2]}"
+            # The rules apply to the value as loader mode reads it, less the
+            # comment; a control character counts anywhere after the =.
+            value_reason "$value"
             if reserved_name "$name"; then
                 note "$n" "name reserved by make"
             elif [[ $listed != *"$newline$name$newline"* ]]; then
-                path_value_reason "$value"
                 if [ -n "$why" ]; then
                     note "$n" "unlisted name with a \$, a control character or a trailing backslash in its value"
                 else
                     unlisted="$unlisted${unlisted:+; }line $n ($name)"
                 fi
             elif [[ $paths == *"$newline$name$newline"* ]]; then
-                path_value_reason "$value"
                 case "$why" in
                     "a dollar sign") note "$n" "path value contains a dollar sign" ;;
                     "a control character") note "$n" "path value contains a control character" ;;
                     "a trailing backslash") note "$n" "path value ends in a backslash" ;;
                 esac
                 [ -n "$why" ] || keep=1
-            elif ! [[ $value =~ $nonpath_re ]]; then
+            elif [ "$why" = "a control character" ] || ! [[ $lv =~ $nonpath_re ]]; then
                 note "$n" "value has a character not allowed outside path variables"
             else
                 keep=1
             fi
-            # The value of an accepted listed setting. A value that ends in a
-            # backslash by make's rule, as from a\\#b, is refused as a raw
-            # one is; only a path value can hold a backslash. A name set
-            # again keeps its place and takes the new value.
-            if [ -n "$keep" ]; then
-                loader_value "$value"
-                if [[ $lv == *\\ ]]; then
-                    note "$n" "path value ends in a backslash"
-                elif [ "$mode" = make ]; then
-                    found=""
-                    for i in "${!set_names[@]}"; do
-                        if [ "${set_names[$i]}" = "$name" ]; then set_values[$i]="$lv"; found=1; break; fi
-                    done
-                    if [ -z "$found" ]; then set_names+=("$name"); set_values+=("$lv"); fi
-                fi
+            # The value of an accepted listed setting. A name set again keeps
+            # its place and takes the new value.
+            if [ -n "$keep" ] && [ "$mode" = make ]; then
+                found=""
+                for i in "${!set_names[@]}"; do
+                    if [ "${set_names[$i]}" = "$name" ]; then set_values[$i]="$lv"; found=1; break; fi
+                done
+                if [ -z "$found" ]; then set_names+=("$name"); set_values+=("$lv"); fi
             fi
         elif [[ $line =~ $operator_re ]]; then
             note "$n" "only a plain = is allowed"
@@ -328,6 +350,11 @@ self_test() {
 
     ok() { echo "  ok    $1"; }
     fail() { echo "  FAIL  $1"; fails=$((fails + 1)); }
+    # Unset, ENV_LOCAL_MAKE means make, and a missing make skips the make
+    # checks; set to a make that is not found, it fails the run.
+    if [ -n "${ENV_LOCAL_MAKE:-}" ] && [ -z "$mkcmd" ]; then
+        fail "ENV_LOCAL_MAKE names $mkname, which is not found, so the make checks cannot run"
+    fi
     # run <env-file> [example]: check a file; sets out and rc.
     # Warnings go to stderr, so out holds only the verdict; warn holds stderr.
     # ENV_LOCAL_QUIET is cleared, so a value exported in the caller's shell
@@ -396,12 +423,25 @@ EOF
     out="$(env -u ENV_LOCAL_QUIET bash "$script" --copy "$tmp/env" "$tmp/example" 2>&1)"; rc=$?
     if [ "$rc" = 2 ] && [[ $out == *"Usage:"* ]]; then ok "--copy is a usage error (exit 2)"
     else fail "--copy is a usage error (exit 2)"; echo "        got (exit $rc): $out"; fi
+    # An ENV_LOCAL_MAKE that is set but not found fails the self-test rather
+    # than skipping every make check. ENV_LOCAL_SELFTEST_NESTED keeps the
+    # nested run from running this check again.
+    if [ -z "${ENV_LOCAL_SELFTEST_NESTED:-}" ]; then
+        out="$(env -u ENV_LOCAL_QUIET ENV_LOCAL_SELFTEST_NESTED=1 ENV_LOCAL_MAKE=no-such-make-selftest bash "$script" --self-test 2>&1)"; rc=$?
+        if [ "$rc" != 0 ] && grep -q 'FAIL  ENV_LOCAL_MAKE names no-such-make-selftest, which is not found' <<<"$out" && ! grep -q 'RESULT: OK' <<<"$out"; then
+            ok "an ENV_LOCAL_MAKE that is not found fails the self-test"
+        else fail "an ENV_LOCAL_MAKE that is not found fails the self-test"; echo "        got (exit $rc): $(tail -3 <<<"$out")"; fi
+    fi
 
     echo "names:"
     printf 'MAKEFLAGS=SECRET\nSHELL=/bin/sh\nMAKEFILES=x\nVPATH=x\noverride=x\nNOT_LISTED=SECRET\n' > "$tmp/env"
     run "$tmp/env"
     expect "reserved names are refused even when listed; an unlisted name alone does not refuse" "line 1 (name reserved by make); line 2 (name reserved by make); line 3 (name reserved by make); line 4 (name reserved by make); line 5 (name reserved by make)"
     no_secret "names"
+    printf '%s\n' '# CC=' '# AR=   # path' '# LINT=' '# GNUMAKE=' '# RM=' '# CCX=' '# LINT_SKIP=' > "$tmp/example-cc"
+    printf '%s\n' 'CC=gcc' 'AR=/usr/bin/ar' 'LINT=x' 'GNUMAKE=x' 'RM=x' 'CCX=ok' 'LINT_SKIP=ruff' > "$tmp/env"
+    run "$tmp/env" "$tmp/example-cc"
+    expect "names GNU make defines by default, such as CC, AR, LINT, GNUMAKE and RM, are refused even when listed; a longer name is not" "line 1 (name reserved by make); line 2 (name reserved by make); line 3 (name reserved by make); line 4 (name reserved by make); line 5 (name reserved by make)"
     printf 'BASH_ENV=/tmp/x\nSHELLOPTS=xtrace\nPS4=x\nPATH=/tmp\nGIT_CLEANUP_ARGS=--execute\nGIT_CLEANUP=x\nWORKTREE_SETUP=x\nPOST_IMAGE_ASSETS=x\n' > "$tmp/env"
     run "$tmp/env" "$root/.env.local.example"
     expect "BASH_ENV, SHELLOPTS, PS4, PATH and the script and flag variables are not in .env.local.example" "UNLISTED line 1 (BASH_ENV); line 2 (SHELLOPTS); line 3 (PS4); line 4 (PATH); line 5 (GIT_CLEANUP_ARGS); line 6 (GIT_CLEANUP); line 7 (WORKTREE_SETUP); line 8 (POST_IMAGE_ASSETS)"
@@ -458,6 +498,17 @@ EOF
     printf 'PLAIN=a\nNEW_ROOT=/SECRET/b    # c\nNEW_ROOT2=/SECRET/b   \n' > "$tmp/env"
     run "$tmp/env"
     expect "unlisted names with blanks at the end are reported, not refused" "UNLISTED line 2 (NEW_ROOT); line 3 (NEW_ROOT2)"
+
+    echo "comments after a value:"
+    printf '%s\n' 'PLAIN=ruff   # skip ruff (slow)' 'ROOT=/a/b  # costs $5' 'OTHER=v # $(shell touch marker) `x` ; & 日本 \' > "$tmp/env"
+    run "$tmp/env"
+    expect "the character rules apply to the value, not to a comment after it" OK
+    printf 'PLAIN=ruff # a\tb\nROOT=/a/b # c\001d\nNEW_X=/a # e\tf\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a control character in a comment after a value is still refused" "line 1 (value has a character not allowed outside path variables); line 2 (path value contains a control character); line 3 (unlisted name with a \$, a control character or a trailing backslash in its value)"
+    printf 'NEW_X=/a # costs $5\nPLAIN=a$b # c\nROOT=/a$(x) # c\n' > "$tmp/env"
+    run "$tmp/env"
+    expect "a \$ in the value itself is still refused, and a \$ only in the comment of an unlisted name is not" "line 2 (value has a character not allowed outside path variables); line 3 (path value contains a dollar sign)"
 
     echo ".env.local.example:"
     run "$root/.env.local.example" "$root/.env.local.example"
@@ -518,6 +569,14 @@ EOF
     rename_word "$tmp/rename" OLD NEW
     if [ "$(cat "$tmp/rename")" = "$(printf '%s\n' 'A := $(NEW) OLD_X XOLD' 'NEW=1 # NEW' 'x')" ]; then ok "rename_word replaces whole words only, at the start, the end and inside a line"
     else fail "rename_word replaces whole words only, at the start, the end and inside a line"; cat "$tmp/rename"; fi
+
+    # The reserved names in the Makefile's loader block, env_local.reserved
+    # with % for *, are the script's, so the two lists cannot drift.
+    local mk_reserved sc_reserved
+    mk_reserved="$(sed -n 's/^override env_local\.reserved := //p' "$root/Makefile" | tr ' ' '\n' | sed '/^$/d; s/%/*/g' | sort | tr '\n' ' ')"
+    sc_reserved="$(printf '%s\n' ${reserved_words[@]+"${reserved_words[@]}"} | sort | tr '\n' ' ')"
+    if [ -n "$mk_reserved" ] && [ "$mk_reserved" = "$sc_reserved" ]; then ok "the Makefile's reserved names are the script's"
+    else fail "the Makefile's reserved names are the script's"; echo "        Makefile: $mk_reserved"; echo "        script:   $sc_reserved"; fi
 
     loader_tests "$tmp"
     make_tests "$root" "$tmp"
@@ -612,6 +671,10 @@ loader_tests() {
     lrun "$lt/env" "$lt/example-root"
     if [ "$out" = "OK ROOT=/a/b" ] && [ "$rc" = 0 ] && [[ $warn == *"line 2 (ROOT2)"* ]]; then ok "a path value with blanks before a comment loads with the blanks removed"
     else fail "a path value with blanks before a comment loads with the blanks removed"; echo "        got (exit $rc): $out / $warn"; fi
+
+    printf 'PLAIN=ruff   # skip ruff (slow)\nROOT=/a/b  # costs $5 $(shell touch marker) `x`\n' > "$lt/env"
+    lrun "$lt/env" "$tmp/example"
+    expect "loader mode drops a comment after a value, whatever it holds, and keeps the value" "OK PLAIN=ruff ROOT=/a/b"
 
     # The output is printed with printf: an echo in POSIX mode would read
     # \\ and \c in a value as escapes.
@@ -835,6 +898,16 @@ loader_make_tests() {
     printf '%s=/p/My Box    # a comment\n' "$data" > "$mk/.env.local"
     out="$(mk loader-probe)"; rc=$?
     probe "a path value with blanks before a comment loads without them, in make and in the recipe environment" "data=[/p/My Box] data-env=[/p/My Box]"
+    printf '%s=/p/x  # costs $5 $(shell touch marker) `touch marker`\n' "$data" > "$mk/.env.local"
+    out="$(mk loader-probe)"; rc=$?
+    probe "a comment after a path value that holds \$ and \$(shell ...) is dropped, and the value loads" "data=[/p/x] data-env=[/p/x]"
+    no_marker "a comment that holds \$(shell ...)"
+    if [ -n "$lint" ]; then
+        printf 'LINT_SKIP=ruff   # skip ruff (slow)\n' > "$mk/.env.local"
+        out="$(mk env-probe)"; rc=$?
+        if [ "$rc" = 0 ] && grep -q ' lint=ruff$' <<<"$out"; then ok "LINT_SKIP=ruff followed by a comment with parentheses loads as ruff"
+        else fail "LINT_SKIP=ruff followed by a comment with parentheses loads as ruff"; echo "        got (exit $rc): $out"; fi
+    fi
     if ! needs pytest "PYTEST_WORKERS=4 followed by blanks and a comment reaches scripts/run_pytest.sh as 4"; then
         :
     elif ! example_lists "$mk/.env.local.example" PYTEST_WORKERS; then
@@ -874,6 +947,18 @@ EOF
     n="$(grep -c 'does not list the names' <<<"$out")"
     if [ "$rc" = 0 ] && [ "$n" = 1 ]; then ok "make warns about an unlisted name once, also when a recipe runs a recursive make"
     else fail "make warns about an unlisted name once, also when a recipe runs a recursive make"; echo "        got (exit $rc, $n warnings): $out"; fi
+    # A parent make without .env.local whose recipe creates it and runs a
+    # recursive make, as make worktree-setup does: the child warns.
+    cp "$mk/.env.local" "$mk/env.next" && rm -f "$mk/.env.local"
+    printf 'rec2:\n\t@cp env.next .env.local\n\t@$(MAKE) --no-print-directory -f Makefile help >/dev/null\n' > "$mk/rec2.mk"
+    out="$(mk -f Makefile -f rec2.mk rec2)"; rc=$?
+    n="$(grep -c 'does not list the names' <<<"$out")"
+    if [ "$rc" = 0 ] && [ "$n" = 1 ]; then ok "a recursive make warns when its parent had no .env.local, as in make worktree-setup"
+    else fail "a recursive make warns when its parent had no .env.local, as in make worktree-setup"; echo "        got (exit $rc, $n warnings): $out"; fi
+    out="$(mkv ENV_LOCAL_LOADED=1 -- env-probe)"; rc=$?
+    n="$(grep -c 'does not list the names' <<<"$out")"
+    if [ "$rc" = 0 ] && [ "$n" = 1 ]; then ok "ENV_LOCAL_LOADED in the caller's environment does not quiet the top-level make"
+    else fail "ENV_LOCAL_LOADED in the caller's environment does not quiet the top-level make"; echo "        got (exit $rc, $n warnings): $out"; fi
     if needs git-cleanup "GIT_CLEANUP_ARGS in .env.local is left out of make -n git-cleanup"; then
         printf 'GIT_CLEANUP_ARGS=--execute\n' > "$mk/.env.local"
         out="$(mk -n git-cleanup)"; rc=$?
@@ -944,8 +1029,18 @@ EOF
     out="$(mkv "$data=/p/env" -- loader-probe)"; rc=$?
     probe "the environment is used when .env.local does not set the name" "data=[/p/env] data-env=[/p/env]" "derived=[/p/env/derived]"
     out="$(mk loader-probe)"; rc=$?
-    probe "with no settings in .env.local, make exports nothing" "derived-env=[unset]" "level-env=[unset]" "internal=[0]"
+    probe "with no settings in .env.local, make exports no setting and no derived name" "derived-env=[unset]" "level-env=[unset]" "internal=[0]"
     printf '%s=/p/file\n' "$data" > "$mk/.env.local"
+    out="$(mk loader-probe .SHELLFLAGS=-ec SELFTEST_LATER_SHELL=/bin/sh)"; rc=$?
+    probe "make .SHELLFLAGS=... does not make SHELL an override variable: a later SHELL := in the Makefile applies" "shell=[/bin/sh]"
+    out="$(mk loader-probe SHELL=/bin/bash SELFTEST_LATER_FLAGS=-ec)"; rc=$?
+    probe "make SHELL=... does not make .SHELLFLAGS an override variable: a later .SHELLFLAGS := applies" "flags=[-ec]"
+    out="$(mk loader-probe "env_local.out=OK $data=/p/evil")"; rc=$?
+    probe "env_local.out on the command line does not replace the loader's output" "data=[/p/file] data-env=[/p/file]"
+    out="$(mk loader-probe "env_local.cmd=echo OK $data=/p/evil")"; rc=$?
+    probe "env_local.cmd on the command line does not replace the loader's command" "data=[/p/file] data-env=[/p/file]"
+    out="$(mk loader-probe "env_local.names=")"; rc=$?
+    probe "env_local.names on the command line does not replace the names" "data=[/p/file] data-env=[/p/file]"
     out="$(mk loader-rec)"; rc=$?
     probe "a recursive make gets the settings; a derived name is not in its environment, so it computes its own ?= value" "data=[/p/file] data-env=[/p/file]" "derived-env=[unset]" "level=[level1] level-env=[unset]"
 
@@ -978,6 +1073,13 @@ bash_env_tests() {
     printf 'echo OK; exec >/dev/null\n' > "$be/okhide"
     : > "$else/first.mk"
     echo "make, BASH_ENV:"
+    # Positive control: the checks below mean nothing where bash does not
+    # run the file BASH_ENV names.
+    if [ "$(env -i PATH="$PATH" BASH_ENV="$be/noise" /bin/bash -c : 2>&1)" != NOISE ]; then
+        fail "positive control: bash here does not run the file BASH_ENV names, so the BASH_ENV checks cannot run"
+        return 0
+    fi
+    ok "positive control: bash runs the file BASH_ENV names"
     # be_copy <dir> <filter command...>: a copy of the throwaway Makefile run
     # through the filter; false when the filter changed nothing.
     be_copy() {
@@ -988,11 +1090,11 @@ bash_env_tests() {
         "$@" < "$mk/Makefile" > "$dir/Makefile"
         ! cmp -s "$mk/Makefile" "$dir/Makefile"
     }
-    needs_shell() { sed '/^env_local\.cmd = /s/$/ ; :/'; }
+    needs_shell() { sed -E '/^(override )?env_local\.cmd = /s/$/ ; :/'; }
     with_override() { echo 'override SHELL := /bin/bash'; needs_shell; }
     no_switch() { needs_shell | sed -E '/^(override )?(SHELL := \/bin\/sh|\.SHELLFLAGS := -c)$/d'; }
     plain_switch() { needs_shell | sed -e 's/^override SHELL := /SHELL := /' -e 's/^override \.SHELLFLAGS := /.SHELLFLAGS := /'; }
-    lookup_outside() { awk '/^env_local\.d := /{next} /^env_local\.shell := /{print "env_local.d := $(env_local.dir)"} {print}'; }
+    lookup_outside() { awk '/^(override )?env_local\.d := /{next} /^(override )?env_local\.shell := /{print "override env_local.d := $(env_local.dir)"} {print}'; }
     local built=""
     be_copy "$be_p" needs_shell || built="$built needs_shell"
     be_copy "$be_o" with_override || built="$built with_override"
@@ -1099,6 +1201,12 @@ make_tests() {
 selftest.q = '$(subst ','\'',$1)'
 SELFTEST_DERIVED ?= $(@DATA@)/derived
 SELFTEST_LEVEL ?= level$(MAKELEVEL)
+ifdef SELFTEST_LATER_SHELL
+SHELL := $(SELFTEST_LATER_SHELL)
+endif
+ifdef SELFTEST_LATER_FLAGS
+.SHELLFLAGS := $(SELFTEST_LATER_FLAGS)
+endif
 loader-probe:
 @TAB@@printf 'data=[%s] data-env=[%s] repo=[%s] repo-env=[%s] derived=[%s] derived-env=[%s] level=[%s] level-env=[%s] shell=[%s] flags=[%s] sh0=[%s] internal=[%s]\n' $(call selftest.q,$(@DATA@)) "$${@DATA@-unset}" $(call selftest.q,$(origin @REPO@)) "$${@REPO@-unset}" $(call selftest.q,$(SELFTEST_DERIVED)) "$${SELFTEST_DERIVED-unset}" $(call selftest.q,$(SELFTEST_LEVEL)) "$${SELFTEST_LEVEL-unset}" $(call selftest.q,$(SHELL)) $(call selftest.q,$(.SHELLFLAGS)) "$$0" "$$(env | grep -c -e '^env_local' -e '^shq=' -e '^SHQ_NEWLINE=' -e '^selftest')"
 loader-rec:
@@ -1263,6 +1371,15 @@ EOF
     stub_stops "MAKEFLAGS stops make" "not a setting: MAKEFLAGS" "OK MAKEFLAGS=x"
     stub_stops "GPATH stops make" "not a setting: GPATH" "OK GPATH=x"
     stub_stops "a default such as CC stops make" "not a setting: CC" "OK CC=x"
+    out="$(mkv CC=gcc -- help)"; rc=$?
+    if [ "$rc" != 0 ] && grep -qF "not a setting: CC" <<<"$out"; then ok "CC stops make also when CC is in make's environment"
+    else fail "CC stops make also when CC is in make's environment"; echo "        got (exit $rc): $out"; fi
+    out="$(mk -R help)"; rc=$?
+    if [ "$rc" != 0 ] && grep -qF "not a setting: CC" <<<"$out"; then ok "CC stops make also under make -R, where CC is undefined"
+    else fail "CC stops make also under make -R, where CC is undefined"; echo "        got (exit $rc): $out"; fi
+    out="$(mk help "env_local.bad=")"; rc=$?
+    if [ "$rc" != 0 ] && grep -qF "not a setting: CC" <<<"$out"; then ok "env_local.bad on the command line does not replace the name check"
+    else fail "env_local.bad on the command line does not replace the name check"; echo "        got (exit $rc): $out"; fi
     if grep -q '^shq[[:blank:]]*=' "$mk/Makefile"; then
         stub_stops "a name the Makefile defines, shq, stops make" "not a setting: shq" "OK shq=x"
     fi

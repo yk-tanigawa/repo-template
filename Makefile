@@ -22,18 +22,16 @@ shq = '$(subst $(SHQ_NEWLINE),'$$'\n'',$(subst ','\'',$1))'
 # Keep this block before any include and before the Makefile assigns its own
 # variables. It finds the directory of this Makefile, where the script and
 # .env.local.example are, from the last word of MAKEFILE_LIST, which an include
-# changes; and it refuses a setting whose name is already defined, such as one
-# with a default below.
+# changes; and it refuses a setting whose name the Makefile already defines,
+# such as one with a default below. It uses SHQ_NEWLINE, defined above.
 ifneq (,$(wildcard .env.local))
-# Internal names hold a dot, which no setting name can hold.
-# env_local.q quotes for /bin/sh, which runs the two $(shell ...) calls below.
-env_local.q = '$(subst ','\'',$1)'
-env_local.hash := \#
-define env_local.nl
-
-
-endef
-ifneq (,$(findstring $(env_local.nl),$(MAKEFILE_LIST)))
+# Internal names hold a dot, which no setting name can hold, and are set with
+# override, so that a value on the command line or in MAKEFLAGS cannot replace
+# them. env_local.q quotes for /bin/sh, which runs the two $(shell ...) calls
+# below.
+override env_local.q = '$(subst ','\'',$1)'
+override env_local.hash := \#
+ifneq (,$(findstring $(SHQ_NEWLINE),$(MAKEFILE_LIST)))
 $(error .env.local was not read: a makefile path holds a newline)
 endif
 # The directory of this Makefile: the last word of MAKEFILE_LIST, or, when the
@@ -41,31 +39,47 @@ endif
 # its longest tail that names a file. POSIX sh, run inside the switch below.
 # ${f#* } is written with env_local.hash, because 3.81 reads a # in this line
 # as the start of a comment.
-env_local.dir0 := $(dir $(lastword $(MAKEFILE_LIST)))
-env_local.find = f=$(call env_local.q,$(MAKEFILE_LIST)); while [ ! -f "$$f" ]; do case $$f in *" "*) f="$${f$(env_local.hash)* }" ;; *) break ;; esac; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"
-env_local.dir = $(if $(filter 1,$(words $(MAKEFILE_LIST))),$(env_local.dir0),$(or $(shell $(env_local.find)),$(env_local.dir0)))
+override env_local.dir0 := $(dir $(lastword $(MAKEFILE_LIST)))
+override env_local.find = f=$(call env_local.q,$(MAKEFILE_LIST)); while [ ! -f "$$f" ]; do case $$f in *" "*) f="$${f$(env_local.hash)* }" ;; *) break ;; esac; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"
+override env_local.dir = $(if $(filter 1,$(words $(MAKEFILE_LIST))),$(env_local.dir0),$(or $(shell $(env_local.find)),$(env_local.dir0)))
 # Only stdout is the verdict. BASH_ENV, SHELLOPTS and BASHOPTS are dropped so
 # the caller's shell setup cannot change the loader or trace values in it.
-# ENV_LOCAL_QUIET=1 in a recursive make prints the unlisted-name warning once.
-env_local.cmd = env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),1) /bin/bash $(call env_local.q,$(env_local.d)scripts/env_local.sh) --make .env.local $(call env_local.q,$(env_local.d).env.local.example)
+# ENV_LOCAL_QUIET=1 in a recursive make whose parent loaded .env.local
+# (ENV_LOCAL_LOADED, set at the end of this block) prints the unlisted-name
+# warning once; a recursive make whose parent had no .env.local, as in make
+# worktree-setup, still prints it.
+override env_local.cmd = env -u BASH_ENV -u SHELLOPTS -u BASHOPTS ENV_LOCAL_QUIET=$(if $(filter-out 0,$(MAKELEVEL)),$(if $(ENV_LOCAL_LOADED),1)) /bin/bash $(call env_local.q,$(env_local.d)scripts/env_local.sh) --make .env.local $(call env_local.q,$(env_local.d).env.local.example)
 # Run both $(shell ...) calls under /bin/sh, which reads no BASH_ENV, then
-# restore SHELL and .SHELLFLAGS. override when either came from the command
-# line or an override directive, where a plain assignment is ignored.
-env_local.shell := $(SHELL)
-env_local.flags := $(.SHELLFLAGS)
-ifneq (,$(filter command override,$(origin SHELL) $(origin .SHELLFLAGS)))
+# restore SHELL and .SHELLFLAGS. Each is switched with override only when its
+# own value came from the command line or an override directive, where a plain
+# assignment is ignored, so a later plain assignment to the other one still
+# applies. Each switch is written out in both forms, because a conditional
+# prefix, as in $(if ...,override) SHELL := /bin/sh, did not assign SHELL on
+# GNU Make 3.81 (docs/env-local-loader.md).
+override env_local.shell := $(SHELL)
+override env_local.flags := $(.SHELLFLAGS)
+override env_local.shell.o := $(filter command override,$(origin SHELL))
+override env_local.flags.o := $(filter command override,$(origin .SHELLFLAGS))
+ifneq (,$(env_local.shell.o))
 override SHELL := /bin/sh
-override .SHELLFLAGS := -c
-env_local.d := $(env_local.dir)
-env_local.out := $(shell $(env_local.cmd))
-override SHELL := $(env_local.shell)
-override .SHELLFLAGS := $(env_local.flags)
 else
 SHELL := /bin/sh
+endif
+ifneq (,$(env_local.flags.o))
+override .SHELLFLAGS := -c
+else
 .SHELLFLAGS := -c
-env_local.d := $(env_local.dir)
-env_local.out := $(shell $(env_local.cmd))
+endif
+override env_local.d := $(env_local.dir)
+override env_local.out := $(shell $(env_local.cmd))
+ifneq (,$(env_local.shell.o))
+override SHELL := $(env_local.shell)
+else
 SHELL := $(env_local.shell)
+endif
+ifneq (,$(env_local.flags.o))
+override .SHELLFLAGS := $(env_local.flags)
+else
 .SHELLFLAGS := $(env_local.flags)
 endif
 ifeq (,$(env_local.out))
@@ -77,33 +91,37 @@ $(error .env.local is not plain settings: $(env_local.out). It may hold only bla
 endif
 $(error .env.local was not read: $(env_local.out))
 endif
-env_local.pairs := $(wordlist 2,$(words $(env_local.out)),$(env_local.out))
-env_local.names := $(foreach env_local.p,$(env_local.pairs),$(firstword $(subst =, ,$(env_local.p))))
+override env_local.pairs := $(wordlist 2,$(words $(env_local.out)),$(env_local.out))
+override env_local.names := $(foreach env_local.p,$(env_local.pairs),$(firstword $(subst =, ,$(env_local.p))))
 # Before any assignment, refuse a word that is not NAME=value, and a name that
-# holds a character other than letters, digits and _, is a directive word or a
-# name make reserves, or is already defined (origin other than undefined,
-# environment or command line), such as shq or a default such as CC.
+# holds a character other than letters, digits and _, that the loader refuses
+# whatever its origin (env_local.reserved: names make reserves, directive
+# words and the variables GNU make defines by default, the same list as
+# reserved_name in scripts/env_local.sh, with % for *), or that the Makefile
+# itself defines (origin file or override), such as shq. The loader refuses
+# the first two already; this covers a broken or edited script.
 ifneq ($(words $(env_local.pairs)),$(words $(foreach env_local.p,$(env_local.pairs),$(filter $(firstword $(subst =, ,$(env_local.p)))=%,$(env_local.p)))))
 $(error .env.local was not read: the loader printed a word that is not NAME=value)
 endif
-env_local.idchars := A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 _
-env_local.strip = $(if $2,$(call env_local.strip,$(subst $(firstword $2),,$1),$(wordlist 2,$(words $2),$2)),$1)
-env_local.words := include sinclude override export unexport define endef undefine ifdef ifndef ifeq ifneq else endif vpath private load
-env_local.bad := $(strip \
+override env_local.idchars := A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 _
+override env_local.strip = $(if $2,$(call env_local.strip,$(subst $(firstword $2),,$1),$(wordlist 2,$(words $2),$2)),$1)
+override env_local.reserved := MAKE% MFLAGS GNUMAKEFLAGS SHELL VPATH GPATH CURDIR SUFFIXES include sinclude override export unexport define endef undefine ifdef ifndef ifeq ifneq else endif vpath private load AR ARFLAGS AS CC CO COFLAGS CPP CTANGLE CWEAVE CXX F77 F77FLAGS FC GET GNUMAKE LD LEX LINT M2C OBJC OUTPUT_OPTION PC RM TANGLE TEX TEXI2DVI WEAVE YACC
+override env_local.bad := $(strip \
   $(foreach env_local.n,$(env_local.names),$(if $(call env_local.strip,$(env_local.n),$(env_local.idchars)),$(env_local.n))) \
-  $(filter $(env_local.words) SHELL MAKE% MFLAGS GNUMAKEFLAGS VPATH GPATH CURDIR SUFFIXES,$(env_local.names)) \
-  $(foreach env_local.n,$(env_local.names),$(if $(filter undefined environment command,$(origin $(env_local.n))),,$(env_local.n))))
+  $(filter $(env_local.reserved),$(env_local.names)) \
+  $(foreach env_local.n,$(env_local.names),$(if $(filter file override,$(firstword $(origin $(env_local.n)))),$(env_local.n))))
 ifneq (,$(env_local.bad))
 $(error .env.local was not read: the loader named something that is not a setting: $(sort $(env_local.bad)))
 endif
 ifneq ($(words $(env_local.names)),$(words $(sort $(env_local.names))))
 $(error .env.local was not read: the loader named a setting twice)
 endif
-env_local.value = $(subst %25,%,$(subst %20, ,$(patsubst $1=%,%,$(filter $1=%,$(env_local.pairs)))))
+override env_local.value = $(subst %25,%,$(subst %20, ,$(patsubst $1=%,%,$(filter $1=%,$(env_local.pairs)))))
 # Decode every value first, then assign each name from its decoded copy. The
 # text that $(eval ...) parses holds a checked name and never a value, and make
-# uses a function's result as text without expanding it again.
-$(foreach env_local.n,$(env_local.names),$(eval env_local.v.$(env_local.n) := $$(call env_local.value,$(env_local.n))))
+# uses a function's result as text without expanding it again. The settings
+# themselves are plain assignments, so a command-line value still wins.
+$(foreach env_local.n,$(env_local.names),$(eval override env_local.v.$(env_local.n) := $$(call env_local.value,$(env_local.n))))
 $(foreach env_local.n,$(env_local.names),$(eval $(env_local.n) := $$(env_local.v.$(env_local.n))))
 # Export only the names .env.local sets. export of an undefined name would put
 # it in the environment as an empty string, and this line must never become a
@@ -111,6 +129,9 @@ $(foreach env_local.n,$(env_local.names),$(eval $(env_local.n) := $$(env_local.v
 ifneq (,$(env_local.names))
 export $(env_local.names)
 endif
+# Tells a recursive make that this make loaded .env.local (see env_local.cmd).
+override ENV_LOCAL_LOADED := 1
+export ENV_LOCAL_LOADED
 endif
 
 EXTERNAL_DATA_ROOT ?= $(PROJECT_EXTERNAL_DATA_ROOT)
