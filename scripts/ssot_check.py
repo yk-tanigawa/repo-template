@@ -437,7 +437,33 @@ def prose_stems(text):
     return set(stems(CODE_OR_PATH_RE.sub(" ", text)))
 
 
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?:\*\*)?\s+(?=[A-Z`\"*(\[])")
+# Split after a sentence end, and after the ** that closes a bold sentence,
+# which stays with its sentence.
+SENTENCE_SPLIT_RE = re.compile(r"(?:(?<=[.!?]\*\*)|(?<=[.!?]))\s+(?=[A-Z`\"*(\[])")
+
+
+CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+STAR_PAIR_RE = re.compile(r"(\*{1,3})(?=\S)(.+?)(?<=\S)\1")
+UNDERSCORE_PAIR_RE = re.compile(r"(?<!\w)(_{1,2})(?=\S)(.+?)(?<=\S)\1(?!\w)")
+
+
+def plain_sentence(text):
+    """text without paired emphasis markers (**x**, *x*, __x__, _x_, ***x***)
+    outside code spans, and without an unpaired run of * or __ at the very
+    start or end (a bold span over several sentences leaves one there), with
+    whitespace collapsed. Anything inside backticks stays."""
+    spans = []
+
+    def keep(match):
+        spans.append(match.group(0))
+        return "\0%d\0" % (len(spans) - 1)
+
+    text = CODE_SPAN_RE.sub(keep, text)
+    text = STAR_PAIR_RE.sub(r"\2", text)
+    text = UNDERSCORE_PAIR_RE.sub(r"\2", text)
+    text = re.sub(r"^\s*(?:\*+|_{2,})|(?:\*+|_{2,})\s*$", "", text)
+    text = re.sub(r"\0(\d+)\0", lambda m: spans[int(m.group(1))], text)
+    return " ".join(text.split())
 
 
 def split_sentences(text):
@@ -729,13 +755,15 @@ class Checker:
 
     def allow_matches(self, entry, file, canon_rel, canon_line, sentence):
         """Whether an [[allow]] entry names this pair: the file, the whole
-        sentence with whitespace normalized, and the canonical section as
-        path#Heading (see Doc.in_section; the path alone for text above the
+        sentence with whitespace normalized, paired emphasis markers outside
+        code spans removed, and an unpaired run at either end removed, and
+        the canonical section as path#Heading (see Doc.in_section; the path alone for text above the
         first heading)."""
         path, _, heading = entry["section"].partition("#")
         return (os.path.normpath(entry["file"]) == os.path.normpath(file)
                 and os.path.normpath(path) == os.path.normpath(canon_rel)
-                and " ".join(sentence.split()) == " ".join(entry["text"].split())
+                and (plain_sentence(sentence) == plain_sentence(entry["text"])
+                     or (sentence.endswith("**") and plain_sentence(sentence[:-2]) == plain_sentence(entry["text"])))
                 and self.doc(canon_rel).in_section(heading, canon_line))
 
     def report_stale_allow(self):
@@ -1691,6 +1719,84 @@ def run_edge_tests(tmp, expect):
     expect(checks(allowed) == ["restated", "stale_allow"], "an [[allow]] entry that names only the start of the sentence does not match")
     _cfg, allowed = allow_run(allow_toml(section="docs/jobs.md#job-submission"))
     expect(allowed == [], "an [[allow]] section may name the heading by its anchor")
+    # Emphasis markers: the splitter keeps the closing ** of a bold sentence with it.
+    expect(split_sentences("**A one.** Then b.") == ["**A one.**", "Then b."], "a split bold sentence keeps its closing **")
+    expect(split_sentences("*A one.* Then b.") == ["*A one.* Then b."], "splitting is unchanged: an italic sentence is not split")
+    expect(split_sentences("A one. Then b.") == ["A one.", "Then b."], "an unemphasized sentence splits as before")
+    for text, want in (("**a b**", "a b"), ("*a b*", "a b"), ("__a b__", "a b"), ("_a b_", "a b"),
+                       ("***a b***", "a b"), ("x **a** y *b* z", "x a y b z"),
+                       ("see `_repos/` and `*.md` and `__init__`", "see `_repos/` and `*.md` and `__init__`"),
+                       ("`**a**` and **b**", "`**a**` and b"), ("the *.md files", "the *.md files"),
+                       ("my_var and other_var", "my_var and other_var"), ("a  *  b", "a * b")):
+        expect(plain_sentence(text) == want, "plain_sentence(%r) == %r" % (text, want))
+
+    def emphasis_repo(name, marker, tail):
+        repo = os.path.join(tmp, name)
+        write_tree(repo, {"docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+                          ".claude/skills/copy/SKILL.md": "# Copy\n\n1. %s%s%s%s\n" % (marker, copied, marker, tail)})
+        return repo
+
+    def matched(found):
+        return "restated" not in checks(found) and "stale_allow" not in checks(found)
+
+    for name, marker, tail in (("bold followed by text", "**", " Then wait for the maintainer."),
+                               ("bold at the end of the block", "**", ""),
+                               ("bold-italic at the end of the block", "***", "")):
+        repo = emphasis_repo("allow-" + name.replace(" ", "-"), marker, tail)
+        _cfg, found = allow_run(repo=repo)
+        expect("restated" in checks(found), "%s: reported without an entry" % name)
+        _cfg, found = allow_run(allow_toml(text=marker + copied + marker), repo=repo)
+        expect(matched(found), "%s: an [[allow]] entry copied with its markers matches" % name)
+        _cfg, found = allow_run(allow_toml(text=copied), repo=repo)
+        expect(matched(found), "%s: an [[allow]] entry without the markers matches" % name)
+    _cfg, found = allow_run(allow_toml(text="**Record the commit and the job IDs for each submission.**"),
+                            repo=emphasis_repo("allow-bold-other", "**", " Then wait for the maintainer."))
+    expect(checks(found) == ["restated", "stale_allow"], "an emphasized entry for a different sentence does not match")
+
+    # An italic or underscore sentence followed by more text is not split, so the entry names the whole text.
+    for name, label, marker in (("italic", "an italic", "*"), ("underscore", "an underscore-italic", "_"),
+                                ("bold-italic", "a bold-italic", "***")):
+        repo = emphasis_repo("allow-" + name, marker, " Then wait for the maintainer.")
+        _cfg, found = allow_run(allow_toml(text=copied), repo=repo)
+        expect("stale_allow" in checks(found), "%s sentence followed by text is not named by its first sentence alone" % label)
+        _cfg, found = allow_run(allow_toml(text="%s%s%s Then wait for the maintainer." % (marker, copied, marker)), repo=repo)
+        expect(matched(found), "an [[allow]] entry with the whole text allows %s sentence followed by text" % label)
+
+    # A bold span over several sentences: the first keeps a lone opening **, the last a lone closing **.
+    span_repo = os.path.join(tmp, "allow-bold-span")
+    write_tree(span_repo, {"docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+                           ".claude/skills/copy/SKILL.md": "# Copy\n\n1. **Note this. %s** Then go.\n" % copied})
+    _cfg, found = allow_run(repo=span_repo)
+    expect("restated" in checks(found), "a bold span over two sentences: the last sentence is reported without an entry")
+    for label, text in (("without markers", copied), ("with its closing **", copied + "**")):
+        _cfg, found = allow_run(allow_toml(text=text), repo=span_repo)
+        expect(matched(found), "the last sentence of a bold span: an [[allow]] entry %s matches" % label)
+    expect(plain_sentence("**Note this.") == "Note this." and plain_sentence("Go on.**") == "Go on.",
+           "plain_sentence drops an unpaired ** at the start or the end")
+    expect(plain_sentence("`**a` and b**") == "`**a` and b", "plain_sentence keeps a marker inside a code span at the end")
+    star = copied.replace("for each submission", "for each *.md submission")
+    star_repo = os.path.join(tmp, "allow-bold-span-star")
+    write_tree(star_repo, {"docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+                           ".claude/skills/copy/SKILL.md": "# Copy\n\n1. **Note this. %s** Then go.\n" % star})
+    _cfg, found = allow_run(repo=star_repo)
+    expect("restated" in checks(found), "a bold span whose last sentence has a lone *: reported without an entry")
+    _cfg, found = allow_run(allow_toml(text=star), repo=star_repo)
+    expect(matched(found), "a lone * in the last sentence of a bold span does not pair with the closing **")
+    span_first = os.path.join(tmp, "allow-bold-span-first")
+    write_tree(span_first, {"docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+                            ".claude/skills/copy/SKILL.md": "# Copy\n\n1. **%s Note this.** Then go.\n" % copied})
+    _cfg, found = allow_run(repo=span_first)
+    expect("restated" in checks(found), "a bold span over two sentences: the first sentence is reported without an entry")
+    for label, text in (("without markers", copied), ("with its opening **", "**" + copied)):
+        _cfg, found = allow_run(allow_toml(text=text), repo=span_first)
+        expect(matched(found), "the first sentence of a bold span: an [[allow]] entry %s matches" % label)
+
+    # A lead-in in italics must not change how the checks split sentences.
+    lead_repo = os.path.join(tmp, "allow-italic-lead")
+    write_tree(lead_repo, {"docs/jobs.md": FIXTURE_DOCS["docs/jobs.md"],
+                           ".claude/skills/copy/SKILL.md": "# Copy\n\n*See docs/jobs.md for the steps.* Ask the maintainer to approve before you submit.\n"})
+    _cfg, found = allow_run(repo=lead_repo)
+    expect(found == [], "an italic lead-in sentence before a decision sentence is checked as before")
     cfg, stale = allow_run(allow_toml(), allow_toml(text="Nothing in the file reads like this."))
     devnull = open(os.devnull, "w")
     expect(checks(stale) == ["stale_allow"] and "[[allow]] 2" in stale[0][1],
