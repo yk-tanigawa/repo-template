@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# check_env_local.sh -- check that .env.local holds only plain settings, before
+# env_local.sh -- check that .env.local holds only plain settings, before
 # Makefile includes it. See docs/local-development.md ("Environment Files").
 #
 # Usage:
-#   scripts/check_env_local.sh <file> <example>         check <file> against <example>
-#   scripts/check_env_local.sh --copy <file> <example>  the same, as Makefile runs it
-#   scripts/check_env_local.sh --self-test              run the fixture test
+#   scripts/env_local.sh <file> <example>         check <file> against <example>
+#   scripts/env_local.sh --copy <file> <example>  the same, as Makefile runs it
+#   scripts/env_local.sh --self-test              run the fixture test
 #
 # Makefile includes .env.local as make code and exports its variables to every
 # recipe, and git ignores the file, so nobody reviews it. Makefile runs this
@@ -290,7 +290,7 @@ self_test() {
     local script root tmp out rc fails=0 hostile i warn n
     script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     root="$(cd "$(dirname "$script")/.." && pwd)"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/check_env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/env_local_test.XXXXXX")" && [ -d "$tmp" ] || {
         echo "RESULT: FAIL - could not create a temporary directory."; return 1
     }
     trap 'rm -rf "$tmp"' RETURN
@@ -509,7 +509,7 @@ EOF
     renamed_tests "$root" "$tmp"
 
     if [ "$fails" -gt 0 ]; then echo "RESULT: FAIL - $fails check(s) failed."; return 1; fi
-    echo "RESULT: OK - check_env_local.sh self-test passed."
+    echo "RESULT: OK - env_local.sh self-test passed."
 }
 
 # --copy: the copy make includes when some names are unlisted.
@@ -585,7 +585,7 @@ renamed_copy() {
     for i in 0 1 2; do olds+=("$(selftest_name "$root/.env.local.example" "${roles[$i]}")"); done
     mkdir -p "$dir/scripts"
     cp "$root/Makefile" "$dir/"
-    for i in check_env_local.sh worktree_setup.sh lint.sh; do
+    for i in env_local.sh worktree_setup.sh lint.sh; do
         if [ -f "$root/scripts/$i" ]; then cp "$root/scripts/$i" "$dir/scripts/"; fi
     done
     sed -e 's/;[[:blank:]]*selftest=[A-Za-z-]*//' -e 's/[[:blank:]]*#[[:blank:]]*selftest=[A-Za-z-]*//' \
@@ -697,7 +697,7 @@ guard_make_tests() {
     # and the .env.local checked is the current directory's.
     mkdir -p "$tmp/m k/scripts" "$tmp/elsewhere"
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/m k/"
-    cp "$mk/scripts/check_env_local.sh" "$tmp/m k/scripts/"
+    cp "$mk/scripts/env_local.sh" "$tmp/m k/scripts/"
     printf 'LINT_SKIP=ruff\nSELFTEST_UNLISTED_ROOT=/SECRET\n' > "$tmp/elsewhere/.env.local"
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/m k/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with a space in the Makefile's directory checks the current directory's .env.local" "$out" "$rc"
@@ -705,7 +705,7 @@ guard_make_tests() {
     # makefile that includes this one.
     mkdir -p "$tmp/s  p/scripts"
     cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/s  p/"
-    cp "$mk/scripts/check_env_local.sh" "$tmp/s  p/scripts/"
+    cp "$mk/scripts/env_local.sh" "$tmp/s  p/scripts/"
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" make -f "$tmp/s  p/Makefile" env-probe 2>&1)"; rc=$?
     unlisted "make -f with two spaces in a row in the Makefile's directory" "$out" "$rc"
     : > "$tmp/elsewhere/first.mk"
@@ -735,7 +735,7 @@ make_tests() {
     repo="$(selftest_name "$root/.env.local.example" example-repo)"
     mkdir -p "$mk/scripts"
     cp "$root/Makefile" "$root/.env.local.example" "$mk/"
-    for name in check_env_local.sh worktree_setup.sh lint.sh; do
+    for name in env_local.sh worktree_setup.sh lint.sh; do
         if [ -f "$root/scripts/$name" ]; then cp "$root/scripts/$name" "$mk/scripts/"; fi
     done
     # Stands in for post_image_assets.sh: prints each argument in brackets.
@@ -853,25 +853,25 @@ make_tests() {
 
     echo "make, a missing or broken check script:"
     printf 'LINT_SKIP=ruff\n' > "$mk/.env.local"
-    mv "$mk/scripts/check_env_local.sh" "$mk/scripts/check_env_local.sh.off"
+    mv "$mk/scripts/env_local.sh" "$mk/scripts/env_local.sh.off"
     out="$(mk help)"; rc=$?
     # GNU make 3.81 discards $(shell) output when the command exits 127, so
     # the error is "printed nothing" there and bash's message is on stderr.
     if [ "$rc" != 0 ] && grep -q '\.env\.local was not checked' <<<"$out"; then ok "a missing script stops make help"
     else fail "a missing script stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'exit 0\n' > "$mk/scripts/check_env_local.sh"
+    printf 'exit 0\n' > "$mk/scripts/env_local.sh"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'missing or broken' <<<"$out"; then ok "a script with no output stops make help"
     else fail "a script with no output stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'echo OK; echo more\n' > "$mk/scripts/check_env_local.sh"
+    printf 'echo OK; echo more\n' > "$mk/scripts/env_local.sh"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ]; then ok "output other than exactly OK stops make help"
     else fail "output other than exactly OK stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'echo "UNLISTED %s/no-such-copy line 1 (X)"\n' "$tmp" > "$mk/scripts/check_env_local.sh"
+    printf 'echo "UNLISTED %s/no-such-copy line 1 (X)"\n' "$tmp" > "$mk/scripts/env_local.sh"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out"; then ok "UNLISTED with a missing copy stops make help"
     else fail "UNLISTED with a missing copy stops make help"; echo "        got (exit $rc): $out"; fi
-    printf 'echo "UNLISTED line 1 (X)"\n' > "$mk/scripts/check_env_local.sh"
+    printf 'echo "UNLISTED line 1 (X)"\n' > "$mk/scripts/env_local.sh"
     out="$(mk help)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out"; then ok "UNLISTED without a copy stops make help"
     else fail "UNLISTED without a copy stops make help"; echo "        got (exit $rc): $out"; fi
@@ -885,7 +885,7 @@ make_tests() {
     ln -s "$tmp/victim" "$tmp/mktmp/env_local.lnk123"
     local named
     for named in "$tmp/victim" "$tmp/notmp/env_local.abc123" "$tmp/mktmp/settings.abc123" "$tmp/mktmp/env_local.abc" "$tmp/mktmp/env_local.lnk123"; do
-        printf 'echo "UNLISTED %s line 1 (X)"\n' "$named" > "$mk/scripts/check_env_local.sh"
+        printf 'echo "UNLISTED %s line 1 (X)"\n' "$named" > "$mk/scripts/env_local.sh"
         out="$(mk help)"; rc=$?
         if [ "$rc" != 0 ] && grep -q 'was not checked' <<<"$out" && [ -e "$named" ]; then ok "UNLISTED naming ${named#"$tmp"/} stops make and keeps the file"
         else fail "UNLISTED naming ${named#"$tmp"/} stops make and keeps the file"; echo "        got (exit $rc): $out"; fi
