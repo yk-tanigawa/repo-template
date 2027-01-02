@@ -34,7 +34,9 @@ quoted text are not commands, except that the $(...) and backtick substitutions
 in a heredoc body whose delimiter is not quoted run (also inside $(( )) and as
 nested backticks) and are checked like any other, and except text that a shell
 runs as code (below). Such substitutions, each whole $(( )), and the rest of the
-body from a $(...) that holds case stay in the fail-closed count. A << is read as a
+body from a $(...) that holds case, or from a $(...) or $(( )) with a ) inside
+${...} or $'...' (the hook and bash 3.2 can end it there, zsh reads on) or with a
+quote or a bare { inside ${...}, stay in the fail-closed count. A << is read as a
 heredoc only when its delimiter starts with a letter, _ or a quote and it is
 outside (( )), $(( )) and the arguments of let; otherwise the text after it is
 read as commands. In a body whose delimiter is not quoted, a line that ends in
@@ -199,14 +201,50 @@ def _arithmetic(text: str, k: int, e: int) -> bool:
 CASE_RE = re.compile(r"(?<![\w.-])case(?![\w.-])")
 
 
+def _paren_in_param(text: str) -> bool:
+    """Whether text, a $(...) up to and including its closing ')', has a ')' inside ${...} or
+    $'...', or a quote or a bare { inside ${...}.
+
+    The paren matcher can end the substitution at a ')' inside them, as bash 3.2 does in a heredoc
+    body, while zsh reads on to a later ')'. A quote or a bare { inside ${...} counts too, since
+    the scan does not follow them and zsh can read a '}' after them as part of the expansion, as
+    in ${x:-'}')} or ${x:-{})}. ${ and } nest, a backslash escapes the next character, and $'...'
+    ends at a ' that no backslash escapes. Quotes outside ${...} are not followed, so a ${ or $'
+    inside them can count."""
+    depth, ansi, k = 0, False, 0
+    while k < len(text):
+        c = text[k]
+        if c == "\\":
+            k += 2
+            continue
+        if ansi:
+            ansi = c != "'"
+        elif text.startswith("${", k):
+            depth += 1
+            k += 1
+        elif text.startswith("$'", k):
+            ansi = True
+            k += 1
+        elif c == "}" and depth:
+            depth -= 1
+        elif c in "'\"{" and depth:
+            return True
+        if c == ")" and (depth or ansi):
+            return True
+        k += 1
+    return False
+
+
 def _body_subs(text: str) -> Tuple[List[str], List[Tuple[int, int]]]:
     """The substitutions in the body of a heredoc whose delimiter is not quoted, which run in the
     shell that reads the heredoc: the command text of each $(...) and backtick substitution, also
     inside $(( )) arithmetic, and the (start, end) ranges of the body that stay in the fail-closed
     count. Each substitution's range is kept, and so is each whole $(( )), whatever the hook reads
     inside it, so that how it tells arithmetic from a command does not matter to the count. A
-    backslash escapes the next character. From a substitution that does not close, or a $(...)
-    whose text holds case (whose patterns end in a ')' that can end it too early), the rest of the
+    backslash escapes the next character. From a substitution that does not close, a $(...)
+    whose text holds case (whose patterns end in a ')' that can end it too early), or a $(...) or
+    $(( )) that _paren_in_param flags (a ')' inside ${...} or $'...', or a quote or a bare {
+    inside ${...}), the rest of the
     body is one command text and one kept range."""
     subs: List[str] = []
     keep: List[Tuple[int, int]] = []
@@ -220,10 +258,11 @@ def _body_subs(text: str) -> Tuple[List[str], List[Tuple[int, int]]]:
                 e = _match_paren(text, k + 1)
             except ParseError:
                 return subs + [text[k + 2:]], keep + [(k, len(text))]
-            if _arithmetic(text, k, e):
-                subs += _body_subs(text[k + 3:e - 1])[0]
-            elif CASE_RE.search(text, k + 2, e):
+            arithmetic = _arithmetic(text, k, e)
+            if _paren_in_param(text[k + 2:e + 1]) or (not arithmetic and CASE_RE.search(text, k + 2, e)):
                 return subs + [text[k + 2:]], keep + [(k, len(text))]
+            if arithmetic:
+                subs += _body_subs(text[k + 3:e - 1])[0]
             else:
                 subs.append(text[k + 2:e])
             keep.append((k, e + 1))

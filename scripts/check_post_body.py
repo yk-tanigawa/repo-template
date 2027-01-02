@@ -54,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -578,6 +579,15 @@ def hook_self_test() -> tuple[list[str], int]:
              "cat > n.md <<EOF\nTotal: $(( 1 + 2 )) for gh pr comment 1 --body x\nEOF", []),
             ("$(case ...) without a post in an unquoted heredoc body",
              "cat > n.md <<EOF\n$(case x in x) echo hi;; esac) notes\nEOF", []),
+            ("unquoted heredoc commit message with $(cat ${VERSION_FILE}) and later gh text",
+             "git commit -F - <<EOF\nBump to $(cat ${VERSION_FILE})\nSee gh pr comment 1 --body x for notes.\nEOF", []),
+            ("unquoted heredoc body with $(( ${a:-1} + 2 )) and later gh text",
+             "cat > n.md <<EOF\nTotal: $(( ${a:-1} + 2 )) for gh pr comment 1 --body x\nEOF", []),
+            ("unquoted heredoc commit message with ${USER} and $'...' in substitutions and no post",
+             "git commit -F - <<EOF\nBuilt by ${USER} with $'tab' for gh pr view 3\n"
+             "$(echo ${USER:-me}) and $(printf $'%s\\n' ok)\nEOF", []),
+            ("commit message in $(cat <<'EOF') with ${x:-)} and $'a\\')' in the text",
+             "git commit -m \"$(cat <<'EOF'\nHandle ${x:-)} and $'a\\')' before gh pr comment 1 --body x.\nEOF\n)\"", []),
             ("unquoted heredoc body with a variable and gh text",
              "cat > n.md <<EOF\nRun gh pr comment 1 --body x as $USER\nEOF", []),
             ("unquoted heredoc body with an escaped \\$(",
@@ -735,6 +745,34 @@ def hook_self_test() -> tuple[list[str], int]:
              "cat <<EOF\n$(case x in x) gh issue comment 3 --body hi;; esac)\nEOF", "inline"),
             ("$(case ...) with a $GH post in an unquoted heredoc body",
              "cat <<EOF\n$(case x in x) $GH issue comment 3 --body hi;; esac)\nEOF", "could not match"),
+            ("a ) in ${x/)/y} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo ${x/)/y}; gh issue comment 3 --body hi)\nEOF", "inline"),
+            ("a ) in ${x:-)} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo ${x:-)}; gh issue comment 3 --body hi)\nEOF", "inline"),
+            ("a ) in $'...' inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo $'a\\')' ; gh issue comment 3 --body hi)\nEOF", "could not parse"),
+            ("a ) in ${x/)/y} inside $(...) in an unquoted heredoc body in a bash -c script",
+             "bash -c 'cat <<EOF\n$(echo ${x/)/y}; gh issue comment 3 --body hi)\nEOF'", "inline"),
+            ("a ) in ${x:-)} inside $(...) in an unquoted heredoc body in a bash -c script",
+             "bash -c 'cat <<EOF\n$(echo ${x:-)}; gh issue comment 3 --body hi)\nEOF'", "inline"),
+            ("a ) in $'...' inside $(...) in an unquoted heredoc body in a bash -c script",
+             "bash -c 'cat <<EOF\n$(echo $'\\''a\\'\\'')'\\'' ; gh issue comment 3 --body hi)\nEOF'", "could not parse"),
+            ("a \")\" in a double-quoted ${...} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo \"${y:-\")\"}\"; gh issue comment 3 --body hi)\nEOF", "inline"),
+            ("a ) in a nested ${...} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo ${x:-${y:-)}}; gh issue comment 3 --body hi)\nEOF", "inline"),
+            ("a ) in ${...} inside a $(...) after $(( ${x} )) in an unquoted heredoc body",
+             "cat <<EOF\n$(( ${x:-1} + 1 )) $(echo ${y:-)}; gh issue comment 3 --body hi)\nEOF", "inline"),
+            ("a ) after '}' in ${...} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo ${x:-'}')}; gh issue comment 3 --body hi)\nEOF", "could not parse"),
+            ("a ) after \"}\" in ${...} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo ${x:-\"}\")}; gh issue comment 3 --body hi)\nEOF", "could not parse"),
+            ("a ) after a bare {} in ${...} inside $(...) in an unquoted heredoc body",
+             "cat <<EOF\n$(echo ${x:-{})}; gh issue comment 3 --body hi)\nEOF", "inline"),
+            ("$${x:-<<EOF }, a bare << after $$, then a gh post",
+             "echo $${x:-<<EOF }\ngh issue comment 3 --body hi\nEOF", "inline"),
+            ("a ) in ${...} inside double-quoted $(...) before a heredoc, then a gh post",
+             "echo \"$(echo ${x:-)}; cat <<'EOF'\n\"\ngh issue comment 3 --body hi\nEOF\n)\"", "could not parse"),
             ("heredoc to bash in an ssh script", "ssh host 'bash <<EOF\n$GH issue comment 3 --body hi\nEOF'",
              "could not match"),
             ("heredoc piped to bash in an ssh script",
@@ -797,6 +835,15 @@ def hook_self_test() -> tuple[list[str], int]:
             expect(f"blocks {label}", code == hook.BLOCK and needle in err, f"exit {code}: {err}")
         code, err = decide("echo 'gh pr view 3 unclosed")
         expect("allows an unparsable command that does not post", code == hook.ALLOW, err)
+
+        # Deeply nested array assignments and substitutions finish well within the hook timeout.
+        for label, command in (("nested array assignments", "x=(" * 40 + "<<EOF" + ")" * 40 + "; gh pr view 3"),
+                               ("nested $(...) in a heredoc body",
+                                "cat <<EOF\n" + "$(echo ${x:-" * 30 + ")}" * 30 + "\ngh pr view 3\nEOF")):
+            started = time.monotonic()
+            decide(command)
+            elapsed = time.monotonic() - started
+            expect(f"runs fast on {label}", elapsed < 2, f"{elapsed:.2f} s")
 
         # A substitution text is analyzed once per run: not again for the script of bash -c or the
         # words of eval, nor again to ask whether the text a shell runs holds a post.
