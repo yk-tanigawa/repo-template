@@ -33,7 +33,8 @@ the files that earlier parts of the outer command write. Heredoc bodies and
 quoted text are not commands, except that the $(...) and backtick substitutions
 in a heredoc body whose delimiter is not quoted run (also inside $(( )) and as
 nested backticks) and are checked like any other, and except text that a shell
-runs as code (below). A << is read as a
+runs as code (below). Such substitutions, each whole $(( )), and the rest of the
+body from a $(...) that holds case stay in the fail-closed count. A << is read as a
 heredoc only when its delimiter starts with a letter, _ or a quote and it is
 outside (( )), $(( )) and the arguments of let; otherwise the text after it is
 read as commands. In a body whose delimiter is not quoted, a line that ends in
@@ -195,13 +196,20 @@ def _arithmetic(text: str, k: int, e: int) -> bool:
         return False
 
 
-def _body_subs(text: str) -> List[Tuple[str, int, int]]:
-    """The $(...) and backtick substitutions in the body of a heredoc whose delimiter is not quoted,
-    which run in the shell that reads the heredoc: (command text, start, end) of each, with the
-    range covering $( and ) or the backticks. A backslash escapes the next character. The
-    substitutions inside $(( )) arithmetic are found too. When a substitution does not close, the
-    rest of the body is returned as one."""
-    out: List[Tuple[str, int, int]] = []
+CASE_RE = re.compile(r"(?<![\w.-])case(?![\w.-])")
+
+
+def _body_subs(text: str) -> Tuple[List[str], List[Tuple[int, int]]]:
+    """The substitutions in the body of a heredoc whose delimiter is not quoted, which run in the
+    shell that reads the heredoc: the command text of each $(...) and backtick substitution, also
+    inside $(( )) arithmetic, and the (start, end) ranges of the body that stay in the fail-closed
+    count. Each substitution's range is kept, and so is each whole $(( )), whatever the hook reads
+    inside it, so that how it tells arithmetic from a command does not matter to the count. A
+    backslash escapes the next character. From a substitution that does not close, or a $(...)
+    whose text holds case (whose patterns end in a ')' that can end it too early), the rest of the
+    body is one command text and one kept range."""
+    subs: List[str] = []
+    keep: List[Tuple[int, int]] = []
     k = 0
     while k < len(text):
         c = text[k]
@@ -211,22 +219,26 @@ def _body_subs(text: str) -> List[Tuple[str, int, int]]:
             try:
                 e = _match_paren(text, k + 1)
             except ParseError:
-                return out + [(text[k + 2:], k, len(text))]
+                return subs + [text[k + 2:]], keep + [(k, len(text))]
             if _arithmetic(text, k, e):
-                out.extend((t, k + 3 + a, k + 3 + b) for t, a, b in _body_subs(text[k + 3:e - 1]))
+                subs += _body_subs(text[k + 3:e - 1])[0]
+            elif CASE_RE.search(text, k + 2, e):
+                return subs + [text[k + 2:]], keep + [(k, len(text))]
             else:
-                out.append((text[k + 2:e], k, e + 1))
+                subs.append(text[k + 2:e])
+            keep.append((k, e + 1))
             k = e + 1
         elif c == "`":
             try:
                 e = _backtick_end(text, k)
             except ParseError:
-                return out + [(_unescape_backticks(text[k + 1:]), k, len(text))]
-            out.append((_unescape_backticks(text[k + 1:e]), k, e + 1))
+                return subs + [_unescape_backticks(text[k + 1:])], keep + [(k, len(text))]
+            subs.append(_unescape_backticks(text[k + 1:e]))
+            keep.append((k, e + 1))
             k = e + 1
         else:
             k += 1
-    return out
+    return subs, keep
 
 
 def _read_delim(src: str, j: int) -> Tuple[str, int]:
@@ -321,8 +333,9 @@ def _skip_heredocs(src: str, j: int, pending: List[Tuple[str, bool, Optional[int
     body is stored under its delimiter's token index. The (start, end) range of each body and its
     delimiter line is added to ``spans``, and to ``body_spans`` under the token index. In a body
     whose delimiter is not quoted, $(...) and backtick substitutions run: they are added to
-    ``body_subs`` and left out of the ranges, so they stay in the fail-closed count; when a line
-    of a body with substitutions was joined with the next, the whole body stays.
+    ``body_subs``, and the ranges _body_subs keeps are left out of the ranges, so they stay in the
+    fail-closed count; when a line of a body with such a range was joined with the next, the
+    whole body stays.
     """
     for delim, strip_tabs, tok, quoted in pending:
         start = j
@@ -341,14 +354,14 @@ def _skip_heredocs(src: str, j: int, pending: List[Tuple[str, bool, Optional[int
         text = "\n".join(lines)
         if bodies is not None and tok is not None:
             bodies[tok] = text
-        runs = [] if quoted else _body_subs(text)
+        runs, keep = ([], []) if quoted else _body_subs(text)
         if body_subs is not None and tok is not None:
-            body_subs.extend((t, tok) for t, _, _ in runs)
-        if runs and joined:
+            body_subs.extend((t, tok) for t in runs)
+        if keep and joined:
             continue
         ranges: List[Tuple[int, int]] = []
         at = start
-        for _, a, b in runs:  # the text between the substitutions, which is plain text
+        for a, b in keep:  # the text between the kept ranges, which is plain text
             ranges.append((at, start + a))
             at = start + b
         ranges.append((at, j))
@@ -488,7 +501,7 @@ def tokenize(src: str, subs: List[Tuple[str, int]], bodies: Optional[Dict[int, s
         if src[i] in "$<>":
             e = _match_paren(src, i + 1, spans)
             if src[i] == "$" and _arithmetic(src, i, e):
-                subs.extend((t, len(toks)) for t, _, _ in _body_subs(src[i + 3:e - 1]))
+                subs.extend((t, len(toks)) for t in _body_subs(src[i + 3:e - 1])[0])
             else:
                 subs.append((src[i + 2:e], len(toks)))
         else:
