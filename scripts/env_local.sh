@@ -1005,6 +1005,59 @@ EOF
     out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$nl/Makefile" help 2>&1)"; rc=$?
     if [ "$rc" != 0 ] && grep -q 'a makefile path holds a newline' <<<"$out"; then ok "a makefile path that holds a newline stops make"
     else fail "a makefile path that holds a newline stops make"; echo "        got (exit $rc): $out"; fi
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" TMPDIR="$tmp/mktmp" "$mkcmd" -f "$nl/Makefile" help SHQ_NEWLINE= 2>&1)"; rc=$?
+    if [ "$rc" != 0 ] && grep -q 'a makefile path holds a newline' <<<"$out"; then ok "SHQ_NEWLINE= on the command line does not turn off the newline check"
+    else fail "SHQ_NEWLINE= on the command line does not turn off the newline check"; echo "        got (exit $rc): $out"; fi
+    # A Makefile whose SHQ_NEWLINE is a plain define, which a command-line
+    # value could empty, stops make.
+    mkdir -p "$tmp/plainnl/scripts"
+    sed 's/^override define SHQ_NEWLINE$/define SHQ_NEWLINE/' "$mk/Makefile" > "$tmp/plainnl/Makefile"
+    cp "$mk/.env.local.example" "$tmp/plainnl/"
+    cp "$mk/scripts/$self" "$tmp/plainnl/scripts/"
+    printf 'LINT_SKIP=ruff\n' > "$tmp/plainnl/.env.local"
+    if cmp -s "$mk/Makefile" "$tmp/plainnl/Makefile"; then
+        fail "a Makefile whose SHQ_NEWLINE is a plain define stops make: Makefile has no override define SHQ_NEWLINE line to change"
+    else
+        out="$(cd "$tmp/plainnl" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" help 2>&1)"; rc=$?
+        if [ "$rc" != 0 ] && grep -q 'SHQ_NEWLINE must be defined with override define' <<<"$out"; then ok "a Makefile whose SHQ_NEWLINE is a plain define stops make"
+        else fail "a Makefile whose SHQ_NEWLINE is a plain define stops make"; echo "        got (exit $rc): $out"; fi
+    fi
+
+    # MAKEFILE_LIST given from outside make would choose the directory the
+    # loader script is taken from: on the command line, in MAKEFLAGS, or in
+    # the environment under make -e. Each stops make before the lookup.
+    mkdir -p "$tmp/other/scripts"
+    : > "$tmp/other/Makefile"
+    printf 'echo "OK %s=/p/evil"\n' "$data" > "$tmp/other/scripts/$self"
+    printf '%s=/p/file\n' "$data" > "$mk/.env.local"
+    # mfl_stops <description>: make stopped on MAKEFILE_LIST and loaded
+    # nothing from the other directory.
+    mfl_stops() {
+        if [ "$rc" != 0 ] && grep -q 'MAKEFILE_LIST was set from outside make' <<<"$out" && ! grep -qF '/p/evil' <<<"$out"; then ok "$1"
+        else fail "$1"; echo "        got (exit $rc): $out"; fi
+    }
+    out="$(mk loader-probe "MAKEFILE_LIST=$tmp/other/Makefile")"; rc=$?
+    mfl_stops "MAKEFILE_LIST on the command line stops make"
+    out="$(mkv "MAKEFLAGS=MAKEFILE_LIST=$tmp/other/Makefile" -- loader-probe)"; rc=$?
+    mfl_stops "MAKEFILE_LIST in MAKEFLAGS stops make"
+    out="$(mkv "MAKEFILE_LIST=$tmp/other/Makefile" -- -e loader-probe)"; rc=$?
+    mfl_stops "MAKEFILE_LIST in the environment under make -e stops make"
+    out="$(mkv "MAKEFILE_LIST=$tmp/other/Makefile" -- loader-probe)"; rc=$?
+    probe "MAKEFILE_LIST in the environment without -e is ignored by make, and the values load" "data=[/p/file] data-env=[/p/file]"
+    # A makefile path that GNU Make 3.81 expands when it records it, such as
+    # a directory named with $HOME: no tail of MAKEFILE_LIST then names a
+    # file, and make must stop rather than take the script from a relative
+    # directory (b/ here). 4.x records the path as written and loads.
+    local dolhome='dol$HOME b'
+    mkdir -p "$tmp/$dolhome/scripts" "$tmp/elsewhere/b/scripts"
+    cp "$mk/Makefile" "$mk/.env.local.example" "$tmp/$dolhome/"
+    cp "$mk/scripts/$self" "$tmp/$dolhome/scripts/"
+    printf 'echo "OK %s=/p/evil"\n' "$data" > "$tmp/elsewhere/b/scripts/$self"
+    printf '%s=/p/file\n' "$data" > "$tmp/elsewhere/.env.local"
+    out="$(cd "$tmp/elsewhere" && env -i PATH="$PATH" HOME="$tmp" "$mkcmd" -f "$tmp/$dolhome/Makefile" loader-probe 2>&1)"; rc=$?
+    if ! grep -qF '/p/evil' <<<"$out" && { { [ "$rc" = 0 ] && grep -qF 'data=[/p/file]' <<<"$out"; } || { [ "$rc" != 0 ] && grep -q 'no tail of MAKEFILE_LIST names a file' <<<"$out"; }; }; then
+        ok "a makefile path that make records differently, as with \$HOME in a directory name under 3.81, loads or stops, and never takes the script from another directory"
+    else fail "a makefile path that make records differently, as with \$HOME in a directory name under 3.81, loads or stops, and never takes the script from another directory"; echo "        got (exit $rc): $out"; fi
 
     echo "make, precedence and the environment of recipes:"
     printf '%s=/p/file\n' "$data" > "$mk/.env.local"

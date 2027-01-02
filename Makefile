@@ -4,8 +4,10 @@ SHELL := /bin/bash
 # each ' as '\'' and each newline as $'\n'. bash reads $'\n' and a POSIX sh
 # such as dash does not, so shq assumes that SHELL is bash. Pass every setting
 # that a recipe uses through it, such as root=$(call shq,$(EXTERNAL_DATA_ROOT)),
-# and then use "$$root" in the shell.
-define SHQ_NEWLINE
+# and then use "$$root" in the shell. SHQ_NEWLINE is defined with override, so
+# a value on the command line cannot empty it; the .env.local loader below
+# checks that.
+override define SHQ_NEWLINE
 
 
 endef
@@ -31,17 +33,29 @@ ifneq (,$(wildcard .env.local))
 # below.
 override env_local.q = '$(subst ','\'',$1)'
 override env_local.hash := \#
+# MAKEFILE_LIST must be make's own: a value from the command line, from
+# MAKEFLAGS or, under make -e, from the environment would choose the directory
+# the loader script is taken from. And SHQ_NEWLINE, which the newline check
+# looks for, must be an override, so a command-line value cannot empty it.
+ifneq (file,$(origin MAKEFILE_LIST))
+$(error .env.local was not read: MAKEFILE_LIST was set from outside make ($(origin MAKEFILE_LIST)), so the directory of this Makefile is unknown)
+endif
+ifneq (override,$(origin SHQ_NEWLINE))
+$(error .env.local was not read: SHQ_NEWLINE must be defined with override define, as in the template's Makefile)
+endif
 ifneq (,$(findstring $(SHQ_NEWLINE),$(MAKEFILE_LIST)))
 $(error .env.local was not read: a makefile path holds a newline)
 endif
 # The directory of this Makefile: the last word of MAKEFILE_LIST, or, when the
 # list has several words (a path with a space, MAKEFILES, a wrapper makefile),
-# its longest tail that names a file. POSIX sh, run inside the switch below.
+# its longest tail that names a file; make stops when no tail does, as when
+# 3.81 records a path holding $ differently. POSIX sh, run inside the switch
+# below.
 # ${f#* } is written with env_local.hash, because 3.81 reads a # in this line
 # as the start of a comment.
 override env_local.dir0 := $(dir $(lastword $(MAKEFILE_LIST)))
 override env_local.find = f=$(call env_local.q,$(MAKEFILE_LIST)); while [ ! -f "$$f" ]; do case $$f in *" "*) f="$${f$(env_local.hash)* }" ;; *) break ;; esac; done; [ -f "$$f" ] && printf '%s/' "$$(dirname -- "$$f")"
-override env_local.dir = $(if $(filter 1,$(words $(MAKEFILE_LIST))),$(env_local.dir0),$(or $(shell $(env_local.find)),$(env_local.dir0)))
+override env_local.dir = $(if $(filter 1,$(words $(MAKEFILE_LIST))),$(env_local.dir0),$(or $(shell $(env_local.find)),$(error .env.local was not read: no tail of MAKEFILE_LIST names a file, so the directory of this Makefile is unknown)))
 # Only stdout is the verdict. BASH_ENV, SHELLOPTS and BASHOPTS are dropped so
 # the caller's shell setup cannot change the loader or trace values in it.
 # ENV_LOCAL_QUIET=1 in a recursive make whose parent loaded .env.local
